@@ -218,6 +218,8 @@ def test_generate_nemotron_mode(mixed_questions):
     assert list(df.columns) == [
         "프로필_성별", "프로필_연령대", "프로필_지역", "프로필_세부지역",
         "프로필_직업", "프로필_학력", "프로필_결혼상태",
+        # C2: Nemotron 모드에도 '프로필_정치 관심도' 컬럼이 추가된다.
+        "프로필_정치 관심도",
         "Q1", "Q2", "Q3",
     ]
     assert len(df) == 10
@@ -243,8 +245,10 @@ def test_generate_nemotron_reproducible(mixed_questions):
     pd.testing.assert_frame_equal(df1, df2)
 
 
-def test_generate_manual_mode_unchanged(mixed_questions):
-    """직접 분포 모드 회귀: 출력 형식이 기존과 동일하다."""
+def test_generate_manual_mode_columns(mixed_questions):
+    """직접 분포 모드 회귀: 출력 형식이 기존과 동일하다.
+    (C2 예외: '프로필_정치 관심도' 컬럼 하나가 추가된다 — 기존 프로젝트
+    폴백으로 차원이 부여되기 때문이다. 그 외의 형식은 동일하다.)"""
     persona_dims = {"성별": {"남성": 50.0, "여성": 50.0},
                     "연령대": {"20대": 50.0, "30대": 50.0}}
     learned = {"Q1": {"matched_col": "c", "type": "single",
@@ -257,6 +261,8 @@ def test_generate_manual_mode_unchanged(mixed_questions):
         generate_fn=fake_generate,
     )
     assert list(df.columns) == ["프로필_성별", "프로필_연령대",
+                                # C2: 기존 프로젝트 폴백으로 추가된 컬럼.
+                                "프로필_정치 관심도",
                                 "Q1", "Q2", "Q3"]
     assert len(df) == 4
     assert svc.last_gen_meta["페르소나 출처"] == "직접 분포 설정"

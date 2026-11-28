@@ -20,7 +20,8 @@ import re
 import pandas as pd
 import pytest
 
-from core.services import (GenerationService, build_checkpoint_fingerprint,
+from core.services import (GenerationService, _CHECKPOINT_VERSION,
+                           build_checkpoint_fingerprint,
                            checkpoint_matches, format_checkpoint_status)
 
 
@@ -310,7 +311,7 @@ def test_checkpoint_status_and_matching(mixed_questions, persona_dims,
         mixed_questions, n, batch_size=batch_size, seed=seed,
         provider_id="gemini", model="dummy", persona_source="manual",
         learned=learned)
-    ckpt = {"version": 1, "fingerprint": fp, "completed_batches": 2,
+    ckpt = {"version": _CHECKPOINT_VERSION, "fingerprint": fp, "completed_batches": 2,
             "total_batches": 3, "rows": [{}] * 8,
             "branch_blanked": {}, "cache_misses": 0, "status": "partial"}
     assert checkpoint_matches(ckpt, fp) is True
@@ -357,7 +358,7 @@ def test_checkpoint_fingerprint_covers_all_inputs(mixed_questions,
         provider_id="gemini", model="dummy", persona_source="manual",
         persona_dims=persona_dims, learned=learned,
         transcripts=transcripts, nemotron_facets=facets)
-    ckpt = {"version": 1, "fingerprint": fp, "completed_batches": 2,
+    ckpt = {"version": _CHECKPOINT_VERSION, "fingerprint": fp, "completed_batches": 2,
             "total_batches": 3, "rows": [{}] * 8,
             "branch_blanked": {}, "cache_misses": 0, "status": "partial"}
     assert checkpoint_matches(ckpt, fp) is True

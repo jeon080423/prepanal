@@ -17,11 +17,14 @@ import unicodedata
 import pandas as pd
 from config import (DEFAULT_BATCH_SIZE, METHODOLOGY_NOTE,
                     NEMOTRON_EXTRACT_SIZE, NEMOTRON_EXTRACT_VERSION,
-                    PERSONA_SOURCES, QUESTIONNAIRE_PARSE_CHUNK_CHARS,
+                    PERSONA_SOURCES, POLITICAL_INTEREST_DIM,
+                    POLITICAL_INTEREST_SOURCE,
+                    QUESTIONNAIRE_PARSE_CHUNK_CHARS,
                     QUESTIONNAIRE_PARSE_OVERLAP_CHARS, SAMPLE_Q_PATH,
                     STRATEGY_ORDER)
-from .persona import (load_nemotron_extract, sample_nemotron_personas,
-                      sample_persona)
+from .persona import (attach_political_interest, load_nemotron_extract,
+                      sample_nemotron_personas, sample_persona,
+                      sample_political_interest)
 from .question_types import get_question_type
 from .strategies import (GenerationContext, get_strategy, select_strategy)
 
@@ -454,7 +457,10 @@ def _questions_between(order: list[str], source: str, target: str) -> list[str]:
 # dict를 그대로 쓴다. seed가 None이면 중단 전 난수 순서를 재현할 수
 # 없어 재개가 불가하다 — ValueError를 낸다.
 # ----------------------------------------------------------------------------
-_CHECKPOINT_VERSION = 1
+# C2: 버전 2로 상향 — C2 이전 체크포인트는 지문이 동일해 diverged로
+# 차단되지 않았으므로, 버전 불일치로 차단한다 (C2 미배포라 버전 2
+# 체크포인트는 존재하지 않는다). 구 체크포인트 재개 시 ValueError.
+_CHECKPOINT_VERSION = 2
 
 
 def _stable_repr(obj) -> str:
@@ -751,6 +757,7 @@ class GenerationService:
     NEMOTRON_PROFILE_COLS = (
         "프로필_성별", "프로필_연령대", "프로필_지역", "프로필_세부지역",
         "프로필_직업", "프로필_학력", "프로필_결혼상태",
+        "프로필_정치 관심도",
     )
 
     def _select_strategy(self, q: dict, ctx: GenerationContext):
@@ -869,6 +876,11 @@ class GenerationService:
                 records, nemotron_quotas, n, rng,
                 count_quotas=nemotron_count_quotas,
                 region_level=nemotron_region_level)
+            # C2: 패널 추출 직후 응답자별 정치 관심도를 동일 rng로 1회 부여한다
+            # (배치 내부가 아니라 패널 생성 시점 — 재개 재생성 시에도 같은
+            # 순서로 재현돼 rng 순서가 꼬이지 않는다). 원본 레코드는 복사해
+            # 발췌본 캐시를 오염시키지 않는다.
+            nemotron_panel = attach_political_interest(nemotron_panel, rng)
             self.last_nemotron_meta = nemotron_meta
         else:
             self.last_nemotron_meta = None
@@ -912,6 +924,13 @@ class GenerationService:
                 else:
                     personas = [sample_persona(persona_dims, rng)
                                 for _ in range(bsize)]
+                    if POLITICAL_INTEREST_DIM not in persona_dims:
+                        # C2 기존 프로젝트 호환: 차원이 없는 프로젝트는
+                        # 기본 분포로 폴백해 부여한다. 재개 재생성도 같은
+                        # 경로를 타므로 rng 순서가 유지된다.
+                        for persona in personas:
+                            persona[POLITICAL_INTEREST_DIM] = (
+                                sample_political_interest(rng))
 
                 if b < resume_from:
                     # --- 이어서 진행: 완료 배치는 재생성 스킵 ---
@@ -1007,6 +1026,9 @@ class GenerationService:
                             "프로필_직업": persona.get("occupation", ""),
                             "프로필_학력": persona.get("education_level", ""),
                             "프로필_결혼상태": persona.get("marital_status", ""),
+                            "프로필_정치 관심도": (
+                                persona.get("political_interest") or
+                                persona.get(POLITICAL_INTEREST_DIM, "")),
                         }
                     else:
                         row = {f"프로필_{dim}": val
@@ -1042,6 +1064,10 @@ class GenerationService:
             profile_cols = list(self.NEMOTRON_PROFILE_COLS)
         else:
             profile_cols = [f"프로필_{dim}" for dim in persona_dims]
+            if POLITICAL_INTEREST_DIM not in persona_dims:
+                # C2 폴백으로 부여한 차원도 컬럼에 남긴다 (없으면 행에는
+                # 있어도 col_order에서 잘려 나간다).
+                profile_cols.append(f"프로필_{POLITICAL_INTEREST_DIM}")
         col_order = profile_cols + [q["id"] for q in questions]
         df = pd.DataFrame(rows)
         df = df[[c for c in col_order if c in df.columns]]
@@ -1064,6 +1090,8 @@ class GenerationService:
 
         self.last_gen_meta = self._build_gen_meta(
             persona_source, nemotron_meta)
+        # C2 (T3-4): 정치 관심도 축의 근거 출처를 결과 메타에 남긴다.
+        self.last_gen_meta["정치 관심도 근거"] = POLITICAL_INTEREST_SOURCE
         # 추정 계측 요약 (화면·엑셀 메타에 그대로 뜬다 — app.py 수정 없이
         # gen_meta → 프로젝트 저장 → 엑셀 메타 경로를 탄다).
         if (mean_estimated_probs or unmatched_total > 0

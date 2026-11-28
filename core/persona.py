@@ -10,7 +10,9 @@ import random
 from config import (AGE_BANDS, NEMOTRON_ALL_FACETS,
                     NEMOTRON_EXTRACT_PATH, NEMOTRON_FACETS,
                     NEMOTRON_FACET_LABELS, NEMOTRON_PROVINCES,
-                    NEMOTRON_TEXT_MAX_CHARS, REGION_MAP,
+                    NEMOTRON_TEXT_MAX_CHARS,
+                    POLITICAL_INTEREST_DIM, POLITICAL_INTEREST_DIST,
+                    POLITICAL_INTEREST_NARRATIVES, REGION_MAP,
                     TRANSCRIPT_EXCERPT_CHARS)
 
 
@@ -33,8 +35,69 @@ def sample_persona(persona_dims: dict[str, dict[str, float]],
     return {dim: weighted_choice(dist, rng) for dim, dist in persona_dims.items()}
 
 
+# ----------------------------------------------------------------------------
+# 정치 관심도 (2차 캘리브레이션 C2)
+#
+# Nemotron 발췌본에는 정치 관심 컬럼이 없다(워커 A 확인: 14개 컬럼 전수·
+# 서술 텍스트 키워드 스캔). 그래서 이 축은 발췌본에서 유도하지 않고 외부
+# 근거 분포(config.POLITICAL_INTEREST_DIST)에서 새로 부여한다.
+# 연령별 차등 부여는 하지 않는다 (연령별 관심도 교차분포 미검증).
+# ----------------------------------------------------------------------------
+def sample_political_interest(
+        rng: random.Random,
+        dist: dict[str, float] | None = None) -> str:
+    """정치 관심도 1건 샘플링 (기본 분포 = config.POLITICAL_INTEREST_DIST)."""
+    return weighted_choice(
+        dist if dist is not None else POLITICAL_INTEREST_DIST, rng)
+
+
+def sample_political_interests(
+        n: int,
+        rng: random.Random,
+        dist: dict[str, float] | None = None) -> list[str]:
+    """정치 관심도 n건 샘플링 (패널 단위 부여용)."""
+    return [sample_political_interest(rng, dist) for _ in range(n)]
+
+
+def political_interest_narrative(level: str) -> str:
+    """수준(높음/보통/낮음) → 프롬프트용 서술 문장.
+
+    저관여 페르소나가 정치 질문에 답할 "성향"을 묘사하는 것이지, 특정
+    답(보기)을 지시하는 문장이 아니다. 수치·조사명은 들어가지 않는다.
+    알 수 없는 수준이면 빈 문자열을 반환한다 (쓰레기 텍스트를 붙이지 않음).
+    """
+    return POLITICAL_INTEREST_NARRATIVES.get(str(level), "")
+
+
+def attach_political_interest(
+        records: list[dict],
+        rng: random.Random,
+        dist: dict[str, float] | None = None) -> list[dict]:
+    """Nemotron 레코드 목록에 정치 관심도를 1건씩 부여해 새 목록으로 반환한다.
+
+    원본 레코드는 복사한다 (발췌본 캐시의 dict를 직접 바꾸면 다음 생성에
+    오염된다). 부여된 값은 "political_interest" 키에 들어간다.
+    패널 추출 직후·배치 루프 전에 한 번만 부를 것 — 배치 내부에서 부르면
+    재개 재생성 시 rng 순서가 꼬인다.
+    """
+    levels = sample_political_interests(len(records), rng, dist)
+    return [dict(rec, political_interest=level)
+            for rec, level in zip(records, levels)]
+
+
 def persona_to_text(persona: dict[str, str]) -> str:
-    return ", ".join(f"{dim} {val}" for dim, val in persona.items())
+    parts = []
+    for dim, val in persona.items():
+        if dim == POLITICAL_INTEREST_DIM:
+            # 라벨("정치 관심도 낮음") 대신 수준별 서술 문장을 붙인다.
+            narrative = political_interest_narrative(val)
+            if narrative:
+                parts.append(f"정치 관심도: {narrative}")
+            else:
+                parts.append(f"{dim} {val}")
+        else:
+            parts.append(f"{dim} {val}")
+    return ", ".join(parts)
 
 
 # ----------------------------------------------------------------------------
@@ -540,13 +603,19 @@ def normalize_nemotron_facets(
 
 
 def nemotron_persona_to_text(record: dict,
-                             facets: tuple[str, ...] = NEMOTRON_FACETS) -> str:
+                             facets: tuple[str, ...] = NEMOTRON_FACETS,
+                             political_interest: str | None = None) -> str:
     """Nemotron 레코드 1건을 프롬프트용 프로필 텍스트로 합성한다.
 
-    [인구통계] 한 줄 + 측면별 서술. 전체 길이가 NEMOTRON_TEXT_MAX_CHARS를
-    넘으면 뒤쪽 측면부터 잘라 상한 안에 넣는다 (인구통계·요약 우선 보존).
+    [인구통계] 한 줄 + [정치 관심도] 서술 + 측면별 서술. 전체 길이가
+    NEMOTRON_TEXT_MAX_CHARS를 넘으면 뒤쪽 측면부터 잘라 상한 안에 넣는다
+    (인구통계·요약 우선 보존). 정치 관심도 줄은 측면보다 앞에 두어
+    잘림으로 사라지지 않게 한다.
     facets로 쓸 측면을 고른다 (기본값 요약+직업, Phase 2에서 주제별 선택).
     레코드에 없는 측면(발췌본 미포함 travel/sports/arts)은 건너뛴다.
+    정치 관심도는 발췌본에 없으므로, 인자 또는 레코드의
+    "political_interest"/"정치 관심도" 키에서 읽는다. 없으면 줄 자체를
+    붙이지 않는다 (빈 라벨이 남지 않는다). 수치·조사명은 들어가지 않는다.
     """
     demo = (
         f"{record.get('sex', '')}, {record.get('age', '')}세"
@@ -555,6 +624,13 @@ def nemotron_persona_to_text(record: dict,
         f"{record.get('occupation', '')}, {record.get('marital_status', '')}"
     )
     parts = [f"[인구통계] {demo}"]
+    level = (political_interest
+             or record.get("political_interest")
+             or record.get(POLITICAL_INTEREST_DIM))
+    if level:
+        narrative = political_interest_narrative(level)
+        if narrative:
+            parts.append(f"[정치 관심도] {narrative}")
     for facet in normalize_nemotron_facets(facets):
         text = (record.get(facet) or "").strip()
         if not text:
@@ -572,7 +648,8 @@ def nemotron_persona_to_text(record: dict,
 def build_persona_texts(personas: list[dict], rng: random.Random,
                         transcripts: list[dict] | None = None,
                         persona_source: str = "manual",
-                        facets: tuple[str, ...] | list[str] | None = None
+                        facets: tuple[str, ...] | list[str] | None = None,
+                        political_interests: list[str] | None = None
                         ) -> list[str]:
     """응답자별 프로필 텍스트.
 
@@ -580,9 +657,20 @@ def build_persona_texts(personas: list[dict], rng: random.Random,
     transcripts가 주어지면 고정밀 모드(스탠포드 Generative Agents 방식):
     인터뷰 발췌문을 페르소나 컨텍스트로 사용한다.
     facets는 Nemotron 모드에서만 쓰인다 (None이면 기본값 요약+직업).
+    political_interests는 응답자별 정치 관심도 수준 목록 (C2).
+    Nemotron 모드에서는 명시 인자(political_interests)가 레코드의
+    "political_interest" 키보다 우선하고 (nemotron_persona_to_text의
+    `political_interest or record.get(...)`), 인자가 없을 때만
+    레코드 키를 쓴다.
+    수동 모드에서는 persona dict에 '정치 관심도' 차원이 있으면
+    persona_to_text가 서술로 확장하고, 차원이 없을 때만 이 인자의
+    서술을 덧붙인다.
     """
     texts = []
-    for p in personas:
+    for i, p in enumerate(personas):
+        level = (political_interests[i]
+                 if political_interests is not None
+                 and i < len(political_interests) else None)
         if transcripts:
             t = rng.choice(transcripts)
             excerpt = t["text"][:TRANSCRIPT_EXCERPT_CHARS]
@@ -590,7 +678,13 @@ def build_persona_texts(personas: list[dict], rng: random.Random,
                 f"인터뷰 기반 페르소나 '{t['name']}' — 다음 실제 인터뷰 내용을 반영:\n{excerpt}"
             )
         elif persona_source == "nemotron":
-            texts.append(nemotron_persona_to_text(p, facets=facets))
+            texts.append(nemotron_persona_to_text(
+                p, facets=facets, political_interest=level))
         else:
-            texts.append(persona_to_text(p))
+            text = persona_to_text(p)
+            if level and POLITICAL_INTEREST_DIM not in p:
+                narrative = political_interest_narrative(level)
+                if narrative:
+                    text = f"{text}, 정치 관심도: {narrative}"
+            texts.append(text)
     return texts

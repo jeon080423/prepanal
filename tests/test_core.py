@@ -156,6 +156,9 @@ def test_generate_mixed_strategies(mixed_questions, persona_dims):
         generate_fn=fake_generate,
     )
     assert list(df.columns) == ["프로필_성별", "프로필_연령대",
+                                # C2: 기존 프로젝트 폴백으로 '정치 관심도'
+                                # 차원이 부여돼 프로필 컬럼이 하나 늘어난다.
+                                "프로필_정치 관심도",
                                 "Q1", "Q2", "Q3"]
     assert len(df) == 4
     assert set(df["Q1"].unique()) <= {"A", "B"}
