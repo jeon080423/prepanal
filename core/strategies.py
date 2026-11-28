@@ -29,6 +29,7 @@ from config import STRATEGY_ORDER
 from . import providers as providers_mod
 from .persona import build_persona_texts, persona_to_text
 from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
+from .reserve_cap import apply_reserve_cap, cap_for_level
 
 
 class UnknownStrategyError(ValueError):
@@ -163,6 +164,49 @@ def _make_unmatched_check(questions: list[dict]):
                         "보기 키를 정확히 복사해 다시 시도해 주세요."
                     )
     return check
+
+
+def _interest_level(persona: dict | None) -> str | None:
+    """응답자 레코드에서 정치 관심도 수준을 읽는다.
+
+    우선순위: "political_interest" 키 > "정치 관심도" 키
+    (persona.py의 nemotron_persona_to_text와 같은 우선순위).
+    둘 다 없으면 None (상한 없음).
+    """
+    if not isinstance(persona, dict):
+        return None
+    for key in ("political_interest", "정치 관심도"):
+        val = persona.get(key)
+        if val:
+            return str(val)
+    return None
+
+
+def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
+                              probs: dict, level: str | None):
+    """응답자별 유보 상한 배선 (C3 — 상한 적용 정책: "낮음"만).
+
+    - level이 "낮음"이 아니면 상한을 걸지 않고 (probs, None)을 반환한다.
+    - level == "낮음"이면 cap_for_level("낮음")으로 가져온 상한을
+      apply_reserve_cap으로 적용하고, info를 ctx.cap_log에 append한다.
+      상한값 리터럴을 여기에 쓰지 않는다 (단일 출처는 reserve_cap.py).
+    - probs 원본은 수정하지 않는다 (apply_reserve_cap이 새 dict 반환).
+    - ctx.cap_log는 GenerationContext 정의에 필드가 없어 getattr
+      방어 코드로 읽고 없으면 만든다 (계약 C3).
+    - 낮음 응답자의 상한 미발동 info(capped=False)도 로그에 남긴다:
+      summarize_cap_log의 "상한 적용 비율" 분모가 전체 평가 건수가
+      되도록 하기 위함이다.
+    """
+    if level != "낮음":
+        return probs, None
+    cap = cap_for_level("낮음")
+    qtype = get_question_type(q["type"])
+    capped, info = apply_reserve_cap(probs, qtype.options_for(q), cap)
+    log = getattr(ctx, "cap_log", None)
+    if log is None:
+        log = ctx.cap_log = []
+    log.append(info)
+    return capped, info
 
 
 def _build_dist_prompt(choice_questions: list[dict],
@@ -320,6 +364,11 @@ class DistributionElicitationStrategy(GenerationStrategy):
                 praw = prow.get(q["id"], {})
                 probs, unmatched = qtype.probs_from_elicited(
                     q, praw if isinstance(praw, dict) else {})
+                # C3 유보 상한: "낮음" 응답자에게만 적용한다.
+                # probs는 응답자·문항별로 새로 계산된 dict라 공유본이
+                # 없으며, est_row에는 상한 적용 후의 유효 분포를 남긴다.
+                probs, _cap_info = _apply_cap_for_respondent(
+                    ctx, q, probs, _interest_level(personas[i]))
                 est_row[q["id"]] = probs
                 unm_row[q["id"]] = unmatched
                 ans[q["id"]] = qtype.sample_from_elicited(q, probs, rng)
@@ -398,7 +447,8 @@ class ConditionalElicitationStrategy(DistributionElicitationStrategy):
             return super().generate(ctx, questions, personas, rng)
         ptexts = self.persona_texts(ctx, personas, rng)
         # -- 1단계: 앵커 답변 추출 -----------------------------------------
-        anchor_answers = self._sample_anchors(ctx, anchors, ptexts, rng)
+        anchor_answers = self._sample_anchors(ctx, anchors, ptexts, rng,
+                                              personas)
         out = [dict(a) for a in anchor_answers]
         if not rest:
             return out
@@ -444,6 +494,9 @@ class ConditionalElicitationStrategy(DistributionElicitationStrategy):
                     praw = prow.get(q["id"], {})
                     probs, unmatched = qtype.probs_from_elicited(
                         q, praw if isinstance(praw, dict) else {})
+                    # C3 유보 상한: "낮음" 응답자에게만 적용한다.
+                    probs, _cap_info = _apply_cap_for_respondent(
+                        ctx, q, probs, _interest_level(personas[i]))
                     est_row[q["id"]] = probs
                     unm_row[q["id"]] = unmatched
                     out[i][q["id"]] = qtype.sample_from_elicited(q, probs, rng)
@@ -451,8 +504,14 @@ class ConditionalElicitationStrategy(DistributionElicitationStrategy):
                 ctx.batch_unmatched.append(unm_row)
         return out
 
-    def _sample_anchors(self, ctx, anchors, ptexts, rng) -> list[dict]:
-        """앵커 답변 샘플링: 학습 분포가 있으면 prior로, 없으면 LLM 분포추출."""
+    def _sample_anchors(self, ctx, anchors, ptexts, rng,
+                        personas: list[dict] | None = None) -> list[dict]:
+        """앵커 답변 샘플링: 학습 분포가 있으면 prior로, 없으면 LLM 분포추출.
+
+        personas를 받으면 응답자별 정치 관심도 수준을 읽어 C3 유보 상한을
+        앵커 문항에도 적용한다. personas가 없으면 상한 없이 동작한다
+        (기존 호출 호환용 기본값 None).
+        """
         learned_anchors = [q for q in anchors if _has_learned_dist(q, ctx)]
         llm_anchors = [q for q in anchors if not _has_learned_dist(q, ctx)]
         out: list[dict] = [{} for _ in ptexts]
@@ -474,6 +533,11 @@ class ConditionalElicitationStrategy(DistributionElicitationStrategy):
                     praw = prow.get(q["id"], {})
                     probs, unmatched = qtype.probs_from_elicited(
                         q, praw if isinstance(praw, dict) else {})
+                    # C3 유보 상한: "낮음" 응답자에게만 적용한다.
+                    persona = (personas[i] if personas is not None
+                               and i < len(personas) else None)
+                    probs, _cap_info = _apply_cap_for_respondent(
+                        ctx, q, probs, _interest_level(persona))
                     est_row[q["id"]] = probs
                     unm_row[q["id"]] = unmatched
                     out[i][q["id"]] = qtype.sample_from_elicited(q, probs, rng)

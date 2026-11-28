@@ -220,6 +220,8 @@ def test_generate_nemotron_mode(mixed_questions):
         "프로필_직업", "프로필_학력", "프로필_결혼상태",
         # C2: Nemotron 모드에도 '프로필_정치 관심도' 컬럼이 추가된다.
         "프로필_정치 관심도",
+        # C3: '프로필_정치 성향' 컬럼이 관심도 바로 뒤에 추가된다.
+        "프로필_정치 성향",
         "Q1", "Q2", "Q3",
     ]
     assert len(df) == 10

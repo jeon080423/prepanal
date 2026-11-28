@@ -18,6 +18,11 @@ import pandas as pd
 
 from config import PANEL_POPULATION_DIFF_THRESHOLD_PP
 
+from .anchor_consistency import build_rules, violation_summary
+from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, INTEREST_LEVELS,
+                          apply_cell_guard, cell_counts, ideology_marginal,
+                          interest_marginal)
+
 
 # 임계값 (조정 가능)
 CEILING_THRESHOLD = 0.85      # 한 보기가 85% 이상이면 천장/바닥 효과
@@ -30,6 +35,21 @@ SHORT_ANSWER_RATIO = 0.3      # 부실 응답 30% 이상이면 문제
 # 구조적 0 판정 임계값 — 추정확률이 이 값 이상인데 출현 0건이면 플래그.
 # question_types.UNMATCHED_MASS_THRESHOLD(= 0.02, 워커 A)와 동일 값.
 STRUCTURAL_ZERO_THRESHOLD = 0.02
+
+# 교차쿼터 셀 진단 임계값 (설계 §5.5 초안 — 최종값).
+# 셀 비중 편차 3%p 이상 또는 건수 편차 10명 이상이면 심각도 "참고"로
+# 보고한다. 구조적 0(셀 관측 0건)은 별도 문제명으로 표기한다.
+CROSS_QUOTA_CELL_PP_THRESHOLD = 3.0
+CROSS_QUOTA_CELL_COUNT_THRESHOLD = 10
+
+# 앵커 계측용 마커 (보기 라벨 텍스트만 쓴다 — 수치는 쓰지 않는다).
+# 앵커 문항 = 보기 목록에 "지지하는 정당 없다"를 포함하는 단수 선택 문항
+# (정당 지지 문항). 대상 문항 = 문항 텍스트에 "직무" 또는 "총선"/"선거"를
+# 포함하는 문항.
+_ANCHOR_RESERVE_MARKER = "지지하는 정당 없다"
+_ANCHOR_PARTY_VALUE_MARKER = "국민의힘"
+_JOB_APPROVAL_MARKER = "잘하고 있다"
+_ELECTION_MAJORITY_MARKERS = ("많이", "다수", "당선", "승리")
 
 
 # 숫자·금액형 주관식 응답에 붙을 수 있는 단위 접미사.
@@ -234,8 +254,43 @@ def diagnose(df: pd.DataFrame, questions: list[dict],
 
     # 5. 패널-모집단 비교 (Phase 2 — panel_reference가 주어진 경우만)
     if panel_reference:
+        # C3: 발췌본 참조에는 관심도·성향 차원이 없다. 두 차원의 참조는
+        # cross_quota 주변분포에서 공급해 합친다. 이미 있는 차원은
+        # 건드리지 않는다 (기존 발췌본 참조와 충돌하지 않게).
+        merged_ref = dict(panel_reference)
+        for _dim, _dist in cross_quota_panel_reference().items():
+            merged_ref.setdefault(_dim, _dist)
         findings.extend(_diagnose_panel_composition(
-            df, panel_reference, panel_threshold_pp))
+            df, merged_ref, panel_threshold_pp))
+
+    # 6. 교차쿼터 셀 진단 (C3) — 관심도·성향 컬럼이 모두 있을 때만.
+    #    없는 프로젝트에서는 빈 목록이라 기존 동작이 유지된다.
+    findings.extend(diagnose_cross_quota_cells(df))
+
+    # 7. 앵커 일관성 계측 (C3, 계약 C4) — 앵커 문항이 없으면 None이라
+    #    finding이 없다. 규칙이 있으면 불일치 0건이어도 finding을 내보낸다
+    #    (계측 기록용 — 0%면 심각도 "info", 1건 이상이면 "참고". 팀장 결정:
+    #    엑셀 리포트에 계측 자체가 보여야 683/684 검증에서 "측정 안 됨"과
+    #    구분된다). 계측·표시만 하고, 응답을 지우거나 다시 뽑지 않는다.
+    _anchor = compute_anchor_mismatch(df, questions)
+    if _anchor is not None:
+        _anchor_severity = ("참고" if _anchor.get("불일치 응답자", 0) > 0
+                            else "info")
+        _per_rule = "; ".join(
+            f"{r['규칙']} {r['건수']}건({r['비율']}%)"
+            for r in _anchor.get("규칙별", []))
+        findings.append({
+            "문항": "(앵커 일관성)",
+            "문제": "앵커 불일치 — 지지정당과 정치 문항 답이 어긋남",
+            "근거": (f"불일치 응답자 {_anchor['불일치 응답자']}건 / "
+                     f"전체 {_anchor['n']}건 "
+                     f"({_anchor['불일치율']}%)"
+                     + (f" — {_per_rule}" if _per_rule else "")),
+            "해결책": ("정치 블록 공동 추출 등 생성 단계 개선 여부를 판단할 때 "
+                       "참고하세요. 불일치가 있다고 응답을 지우거나 다시 "
+                       "뽑지 마세요 — 실제 조사에도 불일치 꼬리가 있습니다."),
+            "심각도": _anchor_severity,
+        })
     return findings
 
 # ----------------------------------------------------------------------------
@@ -248,6 +303,8 @@ _PANEL_DIMS = {
     "프로필_성별": "성별",
     "프로필_연령대": "연령대",
     "프로필_지역": "지역",
+    "프로필_정치 관심도": "정치 관심도",
+    "프로필_정치 성향": "정치 성향",
     "sex": "성별",
     "age_band": "연령대",
     "region": "지역",
@@ -319,6 +376,208 @@ def _diagnose_panel_composition(
                 "심각도": "참고",
             })
     return findings
+
+
+# ----------------------------------------------------------------------------
+# 교차쿼터 참조·셀 진단 (C3)
+# ----------------------------------------------------------------------------
+def cross_quota_panel_reference() -> dict[str, dict[str, float]]:
+    """교차쿼터 주변분포에서 패널 참조 분포(%)를 만든다.
+
+    Nemotron 발췌본에는 관심도·성향 컬럼이 없어 panel_reference를
+    공급할 수 없으므로, cross_quota marginals에서 공급한다.
+    diagnose()는 이 값을 발췌본 참조에 합쳐 쓴다 (이미 있는 차원은
+    건드리지 않는다). app.py step5에서도 같은 함수를 써서 참조를
+    합칠 수 있다.
+    """
+    return {
+        "정치 관심도": {k: v * 100.0
+                        for k, v in interest_marginal().items()},
+        "정치 성향": {k: v * 100.0
+                      for k, v in ideology_marginal().items()},
+    }
+
+
+def diagnose_cross_quota_cells(
+        df: pd.DataFrame,
+        joint: dict[str, dict[str, float]] | None = None,
+        n: int | None = None,
+        threshold_pp: float = CROSS_QUOTA_CELL_PP_THRESHOLD,
+        threshold_count: int = CROSS_QUOTA_CELL_COUNT_THRESHOLD
+        ) -> list[dict]:
+    """관측 9셀 건수 vs 목표 셀 건수(가드 적용 결합표 × n) 비교 진단 (C3).
+
+    Args:
+        df: 생성 결과 DataFrame ("프로필_정치 관심도"·"프로필_정치 성향"
+            컬럼 필요 — 없으면 빈 목록).
+        joint: 결합분포. None이면 cross_quota.CROSS_QUOTA.
+        n: 목표 건수 계산의 분모. None이면 len(df).
+        threshold_pp / threshold_count: 최종 임계값 —
+            셀 비중 편차 3%p 이상 또는 건수 편차 10명 이상이면
+            심각도 "참고"로 보고한다 (설계 §5.5 초안).
+
+    Returns:
+        finding dict 목록 (문제·근거·해결책·심각도). 편차가 임계값
+        미만인 셀은 보고하지 않는다. 셀 관측 0건은 편차 크기와
+        무관하게 '교차쿼터 셀 구조적 0'으로 별도 표기한다.
+    """
+    findings: list[dict] = []
+    if df is None or df.empty:
+        return findings
+    if ("프로필_정치 관심도" not in df.columns
+            or "프로필_정치 성향" not in df.columns):
+        return findings
+    total = int(n) if n is not None else len(df)
+    if total <= 0:
+        return findings
+    # 리뷰 권고 2: 목표 셀 건수는 가드 적용 후 분포로 계산한다.
+    # attach_political_axes가 가드 적용 분포로 셀을 배정하므로, 가드
+    # 미적용 분포와 비교하면 n<281에서 가드 자체가 편차 finding이 된다.
+    _joint = CROSS_QUOTA if joint is None else joint
+    _guarded, _guard_info = apply_cell_guard(_joint, total)
+    targets = cell_counts(_guarded, total)
+    observed: dict[tuple[str, str], int] = {}
+    for interest, ideology in zip(df["프로필_정치 관심도"].astype(str),
+                                  df["프로필_정치 성향"].astype(str)):
+        key = (str(interest), str(ideology))
+        observed[key] = observed.get(key, 0) + 1
+    for interest in INTEREST_LEVELS:
+        for ideology in IDEOLOGY_LEVELS:
+            target = int(targets[interest][ideology])
+            obs = observed.get((interest, ideology), 0)
+            obs_pp = obs / total * 100.0
+            tgt_pp = target / total * 100.0
+            dev_pp = obs_pp - tgt_pp
+            dev_n = obs - target
+            cell = f"{interest}×{ideology}"
+            if obs == 0:
+                findings.append({
+                    "문항": "(교차쿼터 셀)",
+                    "문제": "교차쿼터 셀 구조적 0 (관측 0건)",
+                    "근거": (f"{cell} 셀 목표 {target}건({tgt_pp:.1f}%)인데 "
+                             f"관측 0건 (전체 {total}건 중)"),
+                    "해결책": ("해당 셀의 페르소나가 생성되지 않은 원인을 "
+                               "확인하세요. 셀 가드·쿼터 배정 기록을 보고, "
+                               "의도한 쿼터가 아니라면 셀 목표를 조정하세요."),
+                    "심각도": "참고",
+                })
+            elif (abs(dev_pp) >= threshold_pp
+                    or abs(dev_n) >= threshold_count):
+                sign_pp = "+" if dev_pp >= 0 else ""
+                sign_n = "+" if dev_n >= 0 else ""
+                findings.append({
+                    "문항": "(교차쿼터 셀)",
+                    "문제": "교차쿼터 셀 편차 — 관측 셀 건수가 목표와 다름",
+                    "근거": (f"{cell} 셀 관측 {obs}건({obs_pp:.1f}%) vs "
+                             f"목표 {target}건({tgt_pp:.1f}%), 편차 "
+                             f"{sign_n}{dev_n}건({sign_pp}{dev_pp:.1f}%p)"),
+                    "해결책": ("의도한 쿼터(특정 셀 과대표집 등)가 아니라면 "
+                               "쿼터 배정을 모집단 분포에 가깝게 조정하세요. "
+                               "이 진단은 참고용이며 응답 품질 판정이 아닙니다."),
+                    "심각도": "참고",
+                })
+    return findings
+
+
+# ----------------------------------------------------------------------------
+# 앵커 일관성 계측 진입점 (C3, 계약 C4)
+# ----------------------------------------------------------------------------
+def build_anchor_rules(questions: list[dict]) -> list:
+    """문항 목록에서 앵커 일관성 규칙을 만든다.
+
+    앵커 문항 = 보기 목록에 "지지하는 정당 없다"를 포함하는 단수 선택
+    문항(정당 지지 문항). 대상 문항 = 문항 텍스트에 "직무" 또는
+    "총선"/"선거"를 포함하는 문항. 규칙 정의는 보기 라벨 텍스트만
+    쓴다 (수치는 쓰지 않는다):
+      - 국힘 지지 + 직무 긍정: 앵커값에 정당명을 포함한 보기,
+        대상 보기에 "잘하고 있다"를 포함한 보기
+      - 국힘 지지 + 여당 다수 기대: 앵커값에 정당명을 포함한 보기,
+        대상 보기에 "여당"과 다수 기대 표현을 함께 포함한 보기
+    앵커 문항이 없으면 빈 목록을 반환한다.
+    anchor_consistency.build_rules의 규칙 spec 형태를 그대로 쓴다.
+    """
+    anchors = []
+    for q in (questions or []):
+        if not isinstance(q, dict):
+            continue
+        if q.get("type", "single") != "single":
+            continue
+        options = [str(o) for o in (q.get("options") or [])]
+        if any(_ANCHOR_RESERVE_MARKER in o for o in options):
+            anchors.append(q)
+    if not anchors:
+        return []
+    specs: list[dict] = []
+    for anchor in anchors:
+        anchor_qid = str(anchor.get("id", ""))
+        anchor_values = [o for o in (str(v) for v in anchor.get("options") or [])
+                         if _ANCHOR_PARTY_VALUE_MARKER in o]
+        if not anchor_qid or not anchor_values:
+            continue
+        for q in (questions or []):
+            if not isinstance(q, dict):
+                continue
+            target_qid = str(q.get("id", ""))
+            if not target_qid or target_qid == anchor_qid:
+                continue
+            text = str(q.get("text", ""))
+            options = [str(o) for o in (q.get("options") or [])]
+            if "직무" in text:
+                incoherent = [o for o in options
+                              if _JOB_APPROVAL_MARKER in o]
+                if incoherent:
+                    specs.append({
+                        "anchor_qid": anchor_qid,
+                        "anchor_values": anchor_values,
+                        "target_qid": target_qid,
+                        "incoherent_values": incoherent,
+                        "label": "국민의힘 지지 + 대통령 직무 긍정",
+                        "severity": "warn",
+                    })
+            if "총선" in text or "선거" in text:
+                incoherent = [
+                    o for o in options
+                    if "여당" in o and any(
+                        m in o for m in _ELECTION_MAJORITY_MARKERS)]
+                if incoherent:
+                    specs.append({
+                        "anchor_qid": anchor_qid,
+                        "anchor_values": anchor_values,
+                        "target_qid": target_qid,
+                        "incoherent_values": incoherent,
+                        "label": "국민의힘 지지 + 여당 다수 기대",
+                        "severity": "warn",
+                    })
+    return build_rules(specs)
+
+
+def compute_anchor_mismatch(df: pd.DataFrame,
+                            questions: list[dict]) -> dict | None:
+    """앵커 일관성 계측 진입점 (계약 C4).
+
+    build_anchor_rules(questions)로 규칙을 만들고, df 응답 행에 대해
+    anchor_consistency.violation_summary를 계산한다.
+    앵커 문항이 없어 규칙이 비면 None을 반환한다 (계측 없음, finding
+    없음). 규칙이 있으면 응답을 건드리지 않고 요약 dict만 반환한다:
+    {"n", "규칙별": [{"규칙", "건수", "비율"}], "불일치 응답자",
+     "불일치율", "규칙당 평균 걸림"}.
+    """
+    rules = build_anchor_rules(questions)
+    if not rules:
+        return None
+    if df is None or df.empty:
+        return violation_summary([], rules)
+    needed = sorted({r.anchor_qid for r in rules}
+                    | {r.target_qid for r in rules})
+    rows: list[dict] = []
+    for _, row in df.iterrows():
+        answers: dict[str, str] = {}
+        for qid in needed:
+            if qid in df.columns:
+                val = row[qid]
+                answers[qid] = "" if pd.isna(val) else str(val)
+        rows.append(answers)
+    return violation_summary(rows, rules)
 
 
 def findings_to_dataframe(findings: list[dict]) -> pd.DataFrame:

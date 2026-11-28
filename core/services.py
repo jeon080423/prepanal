@@ -17,15 +17,18 @@ import unicodedata
 import pandas as pd
 from config import (DEFAULT_BATCH_SIZE, METHODOLOGY_NOTE,
                     NEMOTRON_EXTRACT_SIZE, NEMOTRON_EXTRACT_VERSION,
-                    PERSONA_SOURCES, POLITICAL_INTEREST_DIM,
-                    POLITICAL_INTEREST_SOURCE,
+                    PERSONA_SOURCES, POLITICAL_IDEOLOGY_DIM,
+                    POLITICAL_INTEREST_DIM, POLITICAL_INTEREST_SOURCE,
                     QUESTIONNAIRE_PARSE_CHUNK_CHARS,
                     QUESTIONNAIRE_PARSE_OVERLAP_CHARS, SAMPLE_Q_PATH,
                     STRATEGY_ORDER)
-from .persona import (attach_political_interest, load_nemotron_extract,
+from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, IDEOLOGY_SOURCE,
+                          INTEREST_LEVELS, JOINT_SOURCE)
+from .persona import (attach_political_axes, load_nemotron_extract,
                       sample_nemotron_personas, sample_persona,
-                      sample_political_interest)
+                      sample_political_axes_pair, sample_political_interest)
 from .question_types import get_question_type
+from .reserve_cap import summarize_cap_log
 from .strategies import (GenerationContext, get_strategy, select_strategy)
 
 # ----------------------------------------------------------------------------
@@ -457,10 +460,10 @@ def _questions_between(order: list[str], source: str, target: str) -> list[str]:
 # dict를 그대로 쓴다. seed가 None이면 중단 전 난수 순서를 재현할 수
 # 없어 재개가 불가하다 — ValueError를 낸다.
 # ----------------------------------------------------------------------------
-# C2: 버전 2로 상향 — C2 이전 체크포인트는 지문이 동일해 diverged로
-# 차단되지 않았으므로, 버전 불일치로 차단한다 (C2 미배포라 버전 2
-# 체크포인트는 존재하지 않는다). 구 체크포인트 재개 시 ValueError.
-_CHECKPOINT_VERSION = 2
+# C3: 버전 3으로 상향 — C3 이전 체크포인트는 지문이 동일해 diverged로
+# 차단되지 않았으므로, 버전 불일치로 차단한다 (C2 C-1 교훈과 동일).
+# 구 체크포인트 재개 시 ValueError.
+_CHECKPOINT_VERSION = 3
 
 
 def _stable_repr(obj) -> str:
@@ -530,6 +533,11 @@ def build_checkpoint_fingerprint(
                              for t in (transcripts or [])],
         "transcripts_sha": _sha_short(transcripts or []),
         "question_sha": _sha_short(qsig),
+        # C3: 결합분포 자체를 지문에 포함한다. 버전 상향만으로는
+        # 결합분포 변경을 감지할 수 없다 (설계 §5.1 지문 요건) —
+        # CROSS_QUOTA가 바뀌면 이 해시가 바뀌어 구 체크포인트 재개가
+        # 지문 불일치로 차단된다.
+        "cross_quota_sha": _sha_short(CROSS_QUOTA),
         "nemotron_sha": _sha_short({
             "quotas": nemotron_quotas,
             "count_quotas": nemotron_count_quotas,
@@ -718,6 +726,37 @@ def _read_execution_info() -> dict:
             "key_start_index": ksi}
 
 
+def _format_cell_guard(guard: dict | None) -> str:
+    """교차쿼터 셀 가드 info (계약 C1의 apply_cell_guard 결과)를
+    last_gen_meta 표시용 한 줄 문자열로 바꾼다."""
+    if not isinstance(guard, dict) or not guard:
+        return "기록 없음"
+    before = guard.get("min_cell_before")
+    after = guard.get("min_cell_after")
+    target = guard.get("min_cell_target")
+    if not guard.get("adjusted"):
+        return f"미발동 (최소 셀 {before}명, 목표 {target}명)"
+    return (f"발동 (t={guard.get('t')}, 최소 셀 {before}명"
+            f"→{after}명, 목표 {target}명)")
+
+
+def _format_cell_counts(counts: dict | None) -> str:
+    """교차쿼터 셀 건수 (계약 C1의 cell_counts 결과)를
+    last_gen_meta 표시용 한 줄 문자열로 바꾼다.
+    고정 순서(INTEREST_LEVELS × IDEOLOGY_LEVELS)로 나열한다."""
+    if not isinstance(counts, dict) or not counts:
+        return "기록 없음"
+    parts = []
+    for interest in INTEREST_LEVELS:
+        row = counts.get(interest) or {}
+        for ideology in IDEOLOGY_LEVELS:
+            try:
+                parts.append(f"{interest}×{ideology} {int(row.get(ideology, 0))}명")
+            except (TypeError, ValueError):
+                continue
+    return ", ".join(parts) if parts else "기록 없음"
+
+
 # ----------------------------------------------------------------------------
 # 가상 응답 생성 (전략 오케스트레이션)
 # ----------------------------------------------------------------------------
@@ -751,13 +790,17 @@ class GenerationService:
         # 실행 로그 (워커 D의 providers.get_last_call_info() 방어적 읽기):
         # {"fallback_used": bool, "key_start_index": int | None}.
         self.last_execution: dict | None = None
+        # C3: Nemotron 모드 축 부여 결과 (계약 C1의 attach_political_axes
+        # info). 수동 모드에서는 None으로 남는다 (권고 1 — 매 생성 시
+        # else 분기에서 초기화해 직전 실행 값이 잔류하지 않는다).
+        self._last_axes_info: dict | None = None
 
 
     # Nemotron 모드의 프로필 컬럼 순서 (직접 모드의 persona_dims 대응)
     NEMOTRON_PROFILE_COLS = (
         "프로필_성별", "프로필_연령대", "프로필_지역", "프로필_세부지역",
         "프로필_직업", "프로필_학력", "프로필_결혼상태",
-        "프로필_정치 관심도",
+        "프로필_정치 관심도", "프로필_정치 성향",
     )
 
     def _select_strategy(self, q: dict, ctx: GenerationContext):
@@ -876,14 +919,21 @@ class GenerationService:
                 records, nemotron_quotas, n, rng,
                 count_quotas=nemotron_count_quotas,
                 region_level=nemotron_region_level)
-            # C2: 패널 추출 직후 응답자별 정치 관심도를 동일 rng로 1회 부여한다
-            # (배치 내부가 아니라 패널 생성 시점 — 재개 재생성 시에도 같은
-            # 순서로 재현돼 rng 순서가 꼬이지 않는다). 원본 레코드는 복사해
-            # 발췌본 캐시를 오염시키지 않는다.
-            nemotron_panel = attach_political_interest(nemotron_panel, rng)
+            # C3: 패널 추출 직후 응답자별 정치 관심도×성향을 동일 rng로
+            # 1회 결합 부여한다 (배치 내부가 아니라 패널 생성 시점 —
+            # 재개 재생성 시에도 같은 순서로 재현돼 rng 순서가 꼬이지
+            # 않는다). 원본 레코드는 복사해 발췌본 캐시를 오염시키지
+            # 않는다.
+            nemotron_panel, axes_info = attach_political_axes(
+                nemotron_panel, rng)
+            self._last_axes_info = dict(axes_info or {})
             self.last_nemotron_meta = nemotron_meta
         else:
             self.last_nemotron_meta = None
+            # 리뷰 권고 1: 수동 모드에서는 직전 Nemotron 실행의
+            # _last_axes_info가 last_gen_meta에 잔류하지 않게 초기화한다
+            # (gen_service는 모듈 레벨 싱글턴이라 인스턴스가 재사용됨).
+            self._last_axes_info = None
 
         # 분기 규칙 컴파일 (문항 목록에서 한 번만 파싱 — 배치마다 반복하지 않음)
         questions_by_id = {q.get("id"): q for q in questions if q.get("id")}
@@ -924,7 +974,19 @@ class GenerationService:
                 else:
                     personas = [sample_persona(persona_dims, rng)
                                 for _ in range(bsize)]
-                    if POLITICAL_INTEREST_DIM not in persona_dims:
+                    if (POLITICAL_INTEREST_DIM in persona_dims
+                            and POLITICAL_IDEOLOGY_DIM in persona_dims):
+                        # C3: 두 차원이 모두 있으면 결합분포에서 한 쌍을
+                        # 합동 샘플링해 두 차원을 함께 부여한다 (독립
+                        # 샘플링으로 뽑힌 값은 덮어쓴다). 배치 루프는
+                        # 사전 부여된 축을 그대로 쓴다. 재개 재생성도
+                        # 같은 경로를 타므로 rng 순서가 유지된다.
+                        for persona in personas:
+                            _interest, _ideology = (
+                                sample_political_axes_pair(CROSS_QUOTA, rng))
+                            persona[POLITICAL_INTEREST_DIM] = _interest
+                            persona[POLITICAL_IDEOLOGY_DIM] = _ideology
+                    elif POLITICAL_INTEREST_DIM not in persona_dims:
                         # C2 기존 프로젝트 호환: 차원이 없는 프로젝트는
                         # 기본 분포로 폴백해 부여한다. 재개 재생성도 같은
                         # 경로를 타므로 rng 순서가 유지된다.
@@ -1029,6 +1091,14 @@ class GenerationService:
                             "프로필_정치 관심도": (
                                 persona.get("political_interest") or
                                 persona.get(POLITICAL_INTEREST_DIM, "")),
+                            # C3: 축 부여(attach_political_axes)가 남긴
+                            # "political_ideology" 키를 읽는다. 계약 C1에
+                            # 레코드 키 이름이 없어 관심도 키 패턴과 대칭
+                            # 되는 이름을 가정한다 — 워커 A와 키 이름 대조
+                            # 필요. 없으면 빈 값으로 둔다.
+                            "프로필_정치 성향": (
+                                persona.get("political_ideology") or
+                                persona.get(POLITICAL_IDEOLOGY_DIM, "")),
                         }
                     else:
                         row = {f"프로필_{dim}": val
@@ -1086,12 +1156,34 @@ class GenerationService:
                           "total_mass": unmatched_total},
             "retry_counts": list(retry_counts),
         }
+        # C3: 유보 상한 적용 요약 (계약 C3 — 워커 C가 ctx.cap_log에 쌓은
+        # apply_reserve_cap info 목록). cap_log에는 "낮음" 응답자의
+        # 평가 info가 전부 쌓인다 (상한이 걸린 것뿐 아니라 안 걸린 것도
+        # 포함 — 그래야 summarize_cap_log의 "상한 적용 비율" 분모가
+        # 전체 평가 건수가 된다). capped만으로 필터링하지 않고
+        # getattr 결과를 그대로 summarize_cap_log에 넘긴다.
+        # cap_log가 비어 있으면 키를 넣지 않는다. GenerationContext
+        # 정의 파일을 건드리지 않기 위해 getattr 방어 코드로 읽는다.
+        _cap_log = getattr(ctx, "cap_log", None) or []
+        if _cap_log:
+            self.last_estimation["상한 적용"] = summarize_cap_log(_cap_log)
         self.last_execution = _read_execution_info()
 
         self.last_gen_meta = self._build_gen_meta(
             persona_source, nemotron_meta)
         # C2 (T3-4): 정치 관심도 축의 근거 출처를 결과 메타에 남긴다.
         self.last_gen_meta["정치 관심도 근거"] = POLITICAL_INTEREST_SOURCE
+        # C3: 교차쿼터 축 부여 결과 (계약 C1의 axes_info). 수동 모드에서는
+        # axes_info가 없어 키를 넣지 않는다.
+        _axes_info = getattr(self, "_last_axes_info", None)
+        if isinstance(_axes_info, dict) and _axes_info:
+            self.last_gen_meta["정치 성향 근거"] = IDEOLOGY_SOURCE
+            self.last_gen_meta["교차쿼터 출처"] = (
+                _axes_info.get("joint_source") or JOINT_SOURCE)
+            self.last_gen_meta["교차쿼터 가드"] = _format_cell_guard(
+                _axes_info.get("guard"))
+            self.last_gen_meta["교차쿼터 셀 건수"] = _format_cell_counts(
+                _axes_info.get("counts"))
         # 추정 계측 요약 (화면·엑셀 메타에 그대로 뜬다 — app.py 수정 없이
         # gen_meta → 프로젝트 저장 → 엑셀 메타 경로를 탄다).
         if (mean_estimated_probs or unmatched_total > 0

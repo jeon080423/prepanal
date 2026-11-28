@@ -1138,6 +1138,9 @@ def _load_project_to_store(pid: str):
         "gen_meta": None,
         "gen_estimation": None,
         "gen_execution": None,
+        # C3 워커 D: 저장된 n이 없으면 None으로 둔다. 2단계 교차쿼터 표는
+        # 그 경우 기준 인원 300명으로 표시하고, 4단계 입력 기본값은 30이다.
+        "n": None,
         "provider": "gemini",
     }
     for k in PROJECT_STATE_KEYS:
@@ -2548,6 +2551,100 @@ def _render_nemotron_quota_ui() -> bool:
 
 
 # ----------------------------------------------------------------------------
+# C3 교차쿼터 표시 (워커 D, 표시 전용 — 편집 기능 없음)
+# ----------------------------------------------------------------------------
+def _cross_quota_display_data(n_ref: int) -> dict:
+    """관심도×성향 3×3 교차쿼터 표시용 데이터 (순수 함수).
+
+    core/cross_quota.py의 CROSS_QUOTA(결합분포)와 cell_counts(정수 셀 인원)
+    에서만 계산한다. 분포 수치는 여기에 두지 않는다 (단일 출처).
+
+    Args:
+        n_ref: 셀 인원의 기준 인원 (양수).
+
+    Returns:
+        {"n": int, "cells": [{"관심도","성향","비중","인원"} ... 9개],
+         "row_totals": {관심도: {"비중","인원"}},
+         "col_totals": {성향: {"비중","인원"}}}
+        비중은 비율(합 1), 인원은 정수(합 n_ref).
+    """
+    from core.cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS,
+                                  INTEREST_LEVELS, cell_counts)
+    n = int(n_ref)
+    if n <= 0:
+        raise ValueError("기준 인원은 양수여야 합니다.")
+    counts = cell_counts(CROSS_QUOTA, n)
+    cells = []
+    for interest in INTEREST_LEVELS:
+        for ideology in IDEOLOGY_LEVELS:
+            cells.append({
+                "관심도": interest,
+                "성향": ideology,
+                "비중": float(CROSS_QUOTA[interest][ideology]),
+                "인원": int(counts[interest][ideology]),
+            })
+    row_totals = {
+        interest: {
+            "비중": sum(CROSS_QUOTA[interest].values()),
+            "인원": sum(counts[interest].values()),
+        }
+        for interest in INTEREST_LEVELS
+    }
+    col_totals = {
+        ideology: {
+            "비중": sum(CROSS_QUOTA[i][ideology] for i in INTEREST_LEVELS),
+            "인원": sum(counts[i][ideology] for i in INTEREST_LEVELS),
+        }
+        for ideology in IDEOLOGY_LEVELS
+    }
+    return {"n": n, "cells": cells,
+            "row_totals": row_totals, "col_totals": col_totals}
+
+
+def _render_cross_quota_table() -> None:
+    """2단계에 관심도×성향 3×3 표를 표시한다 (표시 전용).
+
+    셀 인원의 기준 인원은 저장된 생성 인원(store "n")이 있으면 그 값,
+    없으면 300명이다 (2단계는 4단계 n 입력 전이라 n이 아직 없을 수 있다).
+    편집 위젯은 넣지 않는다.
+    """
+    try:
+        _n_ref = int(store.get("n") or 300)
+    except (TypeError, ValueError):
+        _n_ref = 300
+    if _n_ref <= 0:
+        _n_ref = 300
+    data = _cross_quota_display_data(_n_ref)
+    st.subheader("관심도 × 성향 교차쿼터 (참고용)")
+    st.caption(
+        f"기준 인원 {_n_ref}명 — 저장된 생성 인원이 있으면 그 값, "
+        "없으면 300명 기준입니다. 표시 전용이며 편집할 수 없습니다."
+    )
+    _rows = []
+    for _interest in ("높음", "보통", "낮음"):
+        _row = {"관심도": _interest}
+        for _cell in data["cells"]:
+            if _cell["관심도"] == _interest:
+                _row[_cell["성향"]] = (
+                    f"{_cell['인원']}명 ({_cell['비중'] * 100:.1f}%)")
+        _rt = data["row_totals"][_interest]
+        _row["합계"] = f"{_rt['인원']}명 ({_rt['비중'] * 100:.1f}%)"
+        _rows.append(_row)
+    _total_row = {"관심도": "합계"}
+    for _ideology in ("진보", "중도", "보수"):
+        _ct = data["col_totals"][_ideology]
+        _total_row[_ideology] = f"{_ct['인원']}명 ({_ct['비중'] * 100:.1f}%)"
+    _total_row["합계"] = f"{data['n']}명 (100.0%)"
+    _rows.append(_total_row)
+    st.dataframe(pd.DataFrame(_rows), use_container_width=True, hide_index=True)
+    st.caption(
+        "출처: 한국행정연구원 2025 사회통합실태조사 주변분포 + "
+        "한국복지패널 2024 관심도 주변분포, IPF 결합"
+        "(보도 경유 확인, 원표 대조 후속)."
+    )
+
+
+# ----------------------------------------------------------------------------
 # Step 2: 응답자 구성
 # ----------------------------------------------------------------------------
 def step2():
@@ -2633,6 +2730,9 @@ def step2():
 
     if source == "nemotron":
         valid = _render_nemotron_quota_ui()
+
+    # C3 교차쿼터 표시 (워커 D, 표시 전용).
+    _render_cross_quota_table()
 
     st.subheader("고정밀 모드 (인터뷰 기반)")
     with st.container(border=True):
@@ -2829,8 +2929,13 @@ def step4():
 
     n = st.number_input(
         f"생성할 응답자 수 (최대 {MAX_RESPONDENTS}명)",
-        min_value=1, max_value=MAX_RESPONDENTS, value=30, step=1,
+        min_value=1, max_value=MAX_RESPONDENTS,
+        value=int(store.get("n") or 30), step=1,
     )
+    # C3 워커 D: n을 세션 상태에 저장한다. PROJECT_STATE_KEYS에 "n"이
+    # 있어 _save_current_project()가 저장·불러오기를 그대로 처리한다
+    # (use_precision과 같은 기존 방식, 새 저장 메커니즘 없음).
+    store.set("n", int(n))
 
     can_run = ok and len(store.get("questions")) > 0
     code_ok = is_code_verified()
@@ -3014,6 +3119,15 @@ def step4():
                 _save_current_project()
             except Exception as e:
                 st.error(f"생성 실패: {e}")
+                # C3 워커 D (과제 5): 체크포인트 버전 불일치 ValueError의
+                # 1차 안내는 4단계 표시부(_resume_ok=False → 경고 +
+                # '처음부터 다시 생성' 버튼)가 이미 담당한다. 생성 호출
+                # 안에서 버전 불일치가 터진 경우에도 같은 안내를 보여준다.
+                if "버전 불일치" in str(e):
+                    st.warning(
+                        "저장된 생성 중단 기록이 현재 앱 버전과 맞지 않습니다. "
+                        "'처음부터 다시 생성'을 눌러 중단 기록을 버리고 "
+                        "새로 시작하세요.")
                 if gen_service.last_checkpoint:
                     store.set("gen_checkpoint", gen_service.last_checkpoint)
                     # 중단 시점 체크포인트를 durable 저장소에도 남긴다
@@ -3123,8 +3237,44 @@ def step5():
     # 진단 결과를 스토어에 저장 (엑셀 다운로드에서 사용)
     store.set("diagnostics", findings)
 
+    # C3 앵커 표시 (워커 D, 계약 C4): diagnose() 직후 앵커 불일치율을
+    # 계측해 저장된 gen_estimation에 합친다. compute_anchor_mismatch는
+    # 워커 B가 diagnostics.py에 만드는 함수라, 아직 없으면 건너뛴다
+    # (getattr 방어 — 함수가 없어도 5단계 표시가 깨지지 않는다).
+    # diagnose()의 findings 표시는 범용 루프(아래 파일럿 진단 리포트)라
+    # 앵커 finding이 생기면 자동으로 표시된다.
+    _anchor_rate = (store.get("gen_estimation") or {}).get("앵커 불일치율")
+    if _anchor_rate is None:
+        try:
+            from core import diagnostics as _diagnostics_mod
+            _compute_anchor = getattr(
+                _diagnostics_mod, "compute_anchor_mismatch", None)
+            if callable(_compute_anchor):
+                _anchor_result = _compute_anchor(
+                    df, store.get("questions") or [])
+                if (isinstance(_anchor_result, dict)
+                        and _anchor_result.get("불일치율") is not None):
+                    _anchor_rate = _anchor_result["불일치율"]
+                    _gen_est = dict(store.get("gen_estimation") or {})
+                    _gen_est["앵커 불일치율"] = _anchor_rate
+                    store.set("gen_estimation", _gen_est)
+        except Exception:
+            _anchor_rate = None
+
     # 핵심 지표 KPI (최상단)
     _render_results_kpi(df, findings, store.get("questions") or [])
+
+    # 앵커 불일치율이 있으면 최소 표시 (gen_estimation에는 위에서 합쳐짐).
+    # 값이 없으면(계측 함수 미구현·규칙 없음) 표시하지 않는다.
+    if _anchor_rate is not None:
+        try:
+            st.metric("앵커 불일치율", f"{float(_anchor_rate):.1f}%")
+            st.caption(
+                "앵커(지지정당) 답변과 다른 정치 문항 답이 어긋난 응답자 비율"
+                "(계측만 — 판정 기준 없음)."
+            )
+        except (TypeError, ValueError):
+            pass
 
     meta = store.get("gen_meta") or {}
     st.caption(SYNTH_LABEL + " 생성 정보는 합성 응답 생성 기록입니다.")

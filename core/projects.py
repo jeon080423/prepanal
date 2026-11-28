@@ -39,6 +39,7 @@ PROJECT_STATE_KEYS = [
     "gen_estimation",  # 워커 C: 추정 확률 계측 (프로젝트 저장 포함)
     "gen_execution",  # 워커 C: 실행 로그 (프로젝트 저장 포함)
     "provider",
+    "n",  # C3 워커 D: 생성할 응답자 수 (4단계 기본값 복원용, 프로젝트 저장 포함)
 ]
 
 

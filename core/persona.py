@@ -11,9 +11,12 @@ from config import (AGE_BANDS, NEMOTRON_ALL_FACETS,
                     NEMOTRON_EXTRACT_PATH, NEMOTRON_FACETS,
                     NEMOTRON_FACET_LABELS, NEMOTRON_PROVINCES,
                     NEMOTRON_TEXT_MAX_CHARS,
+                    POLITICAL_IDEOLOGY_DIM, POLITICAL_IDEOLOGY_NARRATIVES,
                     POLITICAL_INTEREST_DIM, POLITICAL_INTEREST_DIST,
                     POLITICAL_INTEREST_NARRATIVES, REGION_MAP,
                     TRANSCRIPT_EXCERPT_CHARS)
+from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, INTEREST_LEVELS,
+                          JOINT_SOURCE, apply_cell_guard, cell_counts)
 
 
 def weighted_choice(dist: dict[str, float], rng: random.Random) -> str:
@@ -85,6 +88,98 @@ def attach_political_interest(
             for rec, level in zip(records, levels)]
 
 
+# ----------------------------------------------------------------------------
+# 정치 성향 — 관심도×성향 교차쿼터 (3차 캘리브레이션 C3)
+#
+# 결합분포·셀 가드·정수 셀 건수는 core/cross_quota.py(피주임)에만 있고
+# 여기서 재구현하지 않는다. 이 모듈은 가드 적용된 결합분포를 받아
+# 셀 건수만큼 (관심도, 이념) 쌍을 배정하고 레코드에 부여한다.
+# ----------------------------------------------------------------------------
+def political_ideology_narrative(level: str) -> str:
+    """수준(진보/중도/보수) → 프롬프트용 서술 문장.
+
+    사회 변화에 대한 태도·정책 선호의 방향을 묘사하는 것이지, 특정
+    답(보기)을 지시하는 문장이 아니다. 수치·정당명은 들어가지 않는다.
+    알 수 없는 수준이면 빈 문자열을 반환한다 (쓰레기 텍스트를 붙이지 않음).
+    """
+    return POLITICAL_IDEOLOGY_NARRATIVES.get(str(level), "")
+
+
+def build_assignment_list(counts: dict[str, dict[str, int]],
+                          rng: random.Random) -> list[tuple[str, str]]:
+    """정수 셀 건수 → (관심도, 이념) 쌍 목록, rng로 셔플해 반환한다.
+
+    고정 순서(INTEREST_LEVELS × IDEOLOGY_LEVELS)로 펼치므로
+    동일 seed면 동일 목록이 나온다 (재개 재현성).
+    """
+    pairs = [(interest, ideology)
+             for interest in INTEREST_LEVELS
+             for ideology in IDEOLOGY_LEVELS
+             for _ in range(int(counts.get(interest, {}).get(ideology, 0)))]
+    rng.shuffle(pairs)
+    return pairs
+
+
+def attach_political_axes(records: list[dict],
+                          rng: random.Random,
+                          joint: dict[str, dict[str, float]] | None = None,
+                          min_cell: int = 15
+                          ) -> tuple[list[dict], dict]:
+    """레코드 목록에 관심도×성향 두 축을 결합분포대로 부여해 새 목록과
+    info를 반환한다. (공유 계약 C1)
+
+    원본 레코드는 복사한다 (발췌본 캐시의 dict를 직접 바꾸면 다음 생성에
+    오염된다 — C2 attach_political_interest 패턴). joint=None이면
+    cross_quota.CROSS_QUOTA. 가드는 apply_cell_guard로 한 번만 적용하고
+    cell_counts에는 min_cell을 넘기지 않는다 (이중 가드 금지).
+    부여된 값은 "political_interest"·"political_ideology" 키에 들어간다.
+    패널 추출 직후·배치 루프 전에 한 번만 부를 것.
+    n==0이면 빈 목록 + counts {} + 가드 미발동 info를 반환한다
+    (apply_cell_guard는 n=0에서 예외를 던지므로 조기 반환).
+    """
+    n = len(records)
+    if n == 0:
+        return [], {
+            "guard": {"adjusted": False, "t": 0.0,
+                      "min_cell_before": 0, "min_cell_after": 0,
+                      "min_cell_target": int(min_cell)},
+            "counts": {},
+            "joint_source": JOINT_SOURCE,
+        }
+    dist = CROSS_QUOTA if joint is None else joint
+    adjusted, guard = apply_cell_guard(dist, n, min_cell)
+    counts = cell_counts(adjusted, n)
+    assignment = build_assignment_list(counts, rng)
+    new_records = [dict(rec, political_interest=interest,
+                        political_ideology=ideology)
+                   for rec, (interest, ideology)
+                   in zip(records, assignment)]
+    return new_records, {"guard": guard, "counts": counts,
+                         "joint_source": JOINT_SOURCE}
+
+
+def sample_political_axes_pair(joint: dict[str, dict[str, float]],
+                               rng: random.Random) -> tuple[str, str]:
+    """결합분포에서 (관심도, 이념) 한 쌍을 누적 확률로 샘플링한다.
+    (공유 계약 C2 — 수동 모드용)
+
+    9셀을 고정 순서(INTEREST_LEVELS × IDEOLOGY_LEVELS)로 훑는다
+    (weighted_choice와 같은 1회 uniform 방식).
+    """
+    cells = [(i, j) for i in INTEREST_LEVELS for j in IDEOLOGY_LEVELS]
+    probs = [float(joint[i][j]) for i, j in cells]
+    total = sum(probs)
+    if total <= 0:
+        return cells[0]
+    r = rng.uniform(0, total)
+    upto = 0.0
+    for cell, p in zip(cells, probs):
+        upto += p
+        if r <= upto:
+            return cell
+    return cells[-1]
+
+
 def persona_to_text(persona: dict[str, str]) -> str:
     parts = []
     for dim, val in persona.items():
@@ -93,6 +188,13 @@ def persona_to_text(persona: dict[str, str]) -> str:
             narrative = political_interest_narrative(val)
             if narrative:
                 parts.append(f"정치 관심도: {narrative}")
+            else:
+                parts.append(f"{dim} {val}")
+        elif dim == POLITICAL_IDEOLOGY_DIM:
+            # 라벨("정치 성향 진보") 대신 수준별 서술 문장을 붙인다.
+            narrative = political_ideology_narrative(val)
+            if narrative:
+                parts.append(f"정치 성향: {narrative}")
             else:
                 parts.append(f"{dim} {val}")
         else:
@@ -604,18 +706,22 @@ def normalize_nemotron_facets(
 
 def nemotron_persona_to_text(record: dict,
                              facets: tuple[str, ...] = NEMOTRON_FACETS,
-                             political_interest: str | None = None) -> str:
+                             political_interest: str | None = None,
+                             political_ideology: str | None = None) -> str:
     """Nemotron 레코드 1건을 프롬프트용 프로필 텍스트로 합성한다.
 
-    [인구통계] 한 줄 + [정치 관심도] 서술 + 측면별 서술. 전체 길이가
+    [인구통계] 한 줄 + [정치 관심도] 서술 + [정치 성향] 서술 + 측면별 서술.
+    전체 길이가
     NEMOTRON_TEXT_MAX_CHARS를 넘으면 뒤쪽 측면부터 잘라 상한 안에 넣는다
-    (인구통계·요약 우선 보존). 정치 관심도 줄은 측면보다 앞에 두어
+    (인구통계·요약 우선 보존). 정치 관심도·성향 줄은 측면보다 앞에 두어
     잘림으로 사라지지 않게 한다.
     facets로 쓸 측면을 고른다 (기본값 요약+직업, Phase 2에서 주제별 선택).
     레코드에 없는 측면(발췌본 미포함 travel/sports/arts)은 건너뛴다.
     정치 관심도는 발췌본에 없으므로, 인자 또는 레코드의
     "political_interest"/"정치 관심도" 키에서 읽는다. 없으면 줄 자체를
-    붙이지 않는다 (빈 라벨이 남지 않는다). 수치·조사명은 들어가지 않는다.
+    붙이지 않는다 (빈 라벨이 남지 않는다). 정치 성향도 같은 우선순위다
+    (명시 인자 > "political_ideology" 키 > "정치 성향" 키). 수치·조사명은
+    들어가지 않는다.
     """
     demo = (
         f"{record.get('sex', '')}, {record.get('age', '')}세"
@@ -631,6 +737,13 @@ def nemotron_persona_to_text(record: dict,
         narrative = political_interest_narrative(level)
         if narrative:
             parts.append(f"[정치 관심도] {narrative}")
+    ideology = (political_ideology
+                or record.get("political_ideology")
+                or record.get(POLITICAL_IDEOLOGY_DIM))
+    if ideology:
+        narrative = political_ideology_narrative(ideology)
+        if narrative:
+            parts.append(f"[정치 성향] {narrative}")
     for facet in normalize_nemotron_facets(facets):
         text = (record.get(facet) or "").strip()
         if not text:
@@ -649,7 +762,8 @@ def build_persona_texts(personas: list[dict], rng: random.Random,
                         transcripts: list[dict] | None = None,
                         persona_source: str = "manual",
                         facets: tuple[str, ...] | list[str] | None = None,
-                        political_interests: list[str] | None = None
+                        political_interests: list[str] | None = None,
+                        political_ideologies: list[str] | None = None
                         ) -> list[str]:
     """응답자별 프로필 텍스트.
 
@@ -658,11 +772,13 @@ def build_persona_texts(personas: list[dict], rng: random.Random,
     인터뷰 발췌문을 페르소나 컨텍스트로 사용한다.
     facets는 Nemotron 모드에서만 쓰인다 (None이면 기본값 요약+직업).
     political_interests는 응답자별 정치 관심도 수준 목록 (C2).
-    Nemotron 모드에서는 명시 인자(political_interests)가 레코드의
-    "political_interest" 키보다 우선하고 (nemotron_persona_to_text의
-    `political_interest or record.get(...)`), 인자가 없을 때만
+    political_ideologies는 응답자별 정치 성향 수준 목록 (C3) —
+    political_interests와 같은 패턴으로 확장한다.
+    Nemotron 모드에서는 명시 인자(political_interests/political_ideologies)가
+    레코드의 "political_interest"/"political_ideology" 키보다 우선하고
+    (nemotron_persona_to_text의 `인자 or record.get(...)`), 인자가 없을 때만
     레코드 키를 쓴다.
-    수동 모드에서는 persona dict에 '정치 관심도' 차원이 있으면
+    수동 모드에서는 persona dict에 '정치 관심도'/'정치 성향' 차원이 있으면
     persona_to_text가 서술로 확장하고, 차원이 없을 때만 이 인자의
     서술을 덧붙인다.
     """
@@ -671,6 +787,9 @@ def build_persona_texts(personas: list[dict], rng: random.Random,
         level = (political_interests[i]
                  if political_interests is not None
                  and i < len(political_interests) else None)
+        ideology = (political_ideologies[i]
+                    if political_ideologies is not None
+                    and i < len(political_ideologies) else None)
         if transcripts:
             t = rng.choice(transcripts)
             excerpt = t["text"][:TRANSCRIPT_EXCERPT_CHARS]
@@ -679,12 +798,17 @@ def build_persona_texts(personas: list[dict], rng: random.Random,
             )
         elif persona_source == "nemotron":
             texts.append(nemotron_persona_to_text(
-                p, facets=facets, political_interest=level))
+                p, facets=facets, political_interest=level,
+                political_ideology=ideology))
         else:
             text = persona_to_text(p)
             if level and POLITICAL_INTEREST_DIM not in p:
                 narrative = political_interest_narrative(level)
                 if narrative:
                     text = f"{text}, 정치 관심도: {narrative}"
+            if ideology and POLITICAL_IDEOLOGY_DIM not in p:
+                narrative = political_ideology_narrative(ideology)
+                if narrative:
+                    text = f"{text}, 정치 성향: {narrative}"
             texts.append(text)
     return texts
