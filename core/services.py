@@ -54,7 +54,9 @@ class QuestionnaireService:
     @staticmethod
     def question_summary(q: dict) -> str:
         qtype = get_question_type(q["type"])
-        base = f"{q['id']}. {q['text']} ({qtype.label})"
+        note = qtype.summary_note(q)
+        label = f"{qtype.label} · {note}" if note else qtype.label
+        base = f"{q['id']}. {q['text']} ({label})"
         if qtype.needs_options and q.get("options"):
             base += " — " + ", ".join(qtype.options_for(q))
         if q.get("branching"):
@@ -2180,15 +2182,19 @@ class PdfQuestionnaireService:
 규칙:
 1. 각 문항은 {{"text": "문항 내용", "type": "single|multi|likert|open", "options": ["보기1", "보기2", ...], "branching": "분기 설명 또는 빈 문자열"}} 형태입니다.
 2. type 판단 기준:
-   - single: 보기 중 하나만 선택 (단일선택)
+   - single: 보기 중 하나만 선택 (단일선택, 명목형)
    - multi: 복수 선택 가능 (다중선택, "모두 선택" 등)
-   - likert: 5점 척도 (매우 그렇다~전혀 그렇지 않다 등)
+   - likert: 척도형 (리커트, 빈도, 정도 등). 보기 개수가 곧 척도 점수입니다 — 보기가 4개면 4점, 5개면 5점, 7개면 7점 척도입니다.
    - open: 주관식 서술형
-3. 분기문항(스킵 로직)이 있으면 branching에 설명을 적으세요. 예: "문3에서 ① 응답 시 문5로 이동", "문2의 ② 응답자만 응답"
+3. likert(척도형) 문항의 options에는 원문 보기를 위에서 아래 순서 그대로 넣으세요.
+   - 보기 개수를 바꾸지 마세요. 4점 척도를 5점 보기로 늘리거나 5점을 4점으로 줄이지 마세요.
+   - 원문에 없는 보기를 새로 만들지 마세요(예: 4점 척도에 '보통이다'를 추가하지 마세요).
+   - 보기 문구를 요약·의역하지 말고 원문 표기 그대로 넣으세요.
+4. 분기문항(스킵 로직)이 있으면 branching에 설명을 적으세요. 예: "문3에서 ① 응답 시 문5로 이동", "문2의 ② 응답자만 응답"
    분기가 없으면 빈 문자열("")을 넣으세요.
-4. 보기 번호(①②③, 1. 2. 3. 등)는 제거하고 보기 내용만 추출하세요.
-5. 설문 안내문, 표지, 인구통계 안내 등은 문항에서 제외하세요.
-6. JSON 배열만 출력하고 다른 설명은 붙이지 마세요.{segment_note}
+5. 보기 번호(①②③, 1. 2. 3. 등)는 제거하고 보기 내용만 추출하세요.
+6. 설문 안내문, 표지, 인구통계 안내 등은 문항에서 제외하세요.
+7. JSON 배열만 출력하고 다른 설명은 붙이지 마세요.{segment_note}
 --- 설문지 텍스트 ---
 {text}
 --- 끝 ---"""
@@ -2267,6 +2273,7 @@ class PdfQuestionnaireService:
             "parsed_questions": 0,
             "unique_questions": 0,
             "duplicates_removed": 0,
+            "likert_without_options": 0,
         }
         if not chunks:
             return []
@@ -2297,4 +2304,9 @@ class PdfQuestionnaireService:
             unique.append(question)
         cls.last_parse_stats["unique_questions"] = len(unique)
         cls.last_parse_stats["duplicates_removed"] = len(parsed) - len(unique)
+        # 원문 보기를 못 잡은 척도형 문항 수를 남긴다. 이 문항은 고정 5점
+        # 보기로 폴백하므로, UI가 원문과 다를 수 있음을 안내할 수 있다.
+        cls.last_parse_stats["likert_without_options"] = sum(
+            1 for q in unique
+            if q.get("type") == "likert" and len(q.get("options") or []) < 2)
         return unique
