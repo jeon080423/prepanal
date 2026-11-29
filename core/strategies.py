@@ -31,7 +31,8 @@ from .party_balance import (MINOR_PARTY_CAP, PartyBalanceTracker,
                             is_party_question)
 from .persona import build_persona_texts, persona_to_text
 from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
-from .reserve_cap import apply_reserve_cap, cap_for_level
+from .reserve_cap import (NO_CAP, apply_reserve_cap, cap_for_level,
+                          composite_cap_for_level, composite_labels)
 
 
 class UnknownStrategyError(ValueError):
@@ -245,24 +246,30 @@ def _apply_party_balance(ctx: GenerationContext, q: dict, probs: dict,
 
 def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
                               probs: dict, level: str | None):
-    """응답자별 유보 상한 배선 (C3 — 상한 적용 정책: "낮음"만).
+    """응답자별 유보 상한 배선 (C3 + 4차 ②).
 
-    - level이 "낮음"이 아니면 상한을 걸지 않고 (probs, None)을 반환한다.
-    - level == "낮음"이면 cap_for_level("낮음")으로 가져온 상한을
-      apply_reserve_cap으로 적용하고, info를 ctx.cap_log에 append한다.
-      상한값 리터럴을 여기에 쓰지 않는다 (단일 출처는 reserve_cap.py).
-    - probs 원본은 수정하지 않는다 (apply_reserve_cap이 새 dict 반환).
-    - ctx.cap_log는 GenerationContext 정의에 필드가 없어 getattr
-      방어 코드로 읽고 없으면 만든다 (계약 C3).
-    - 낮음 응답자의 상한 미발동 info(capped=False)도 로그에 남긴다:
-      summarize_cap_log의 "상한 적용 비율" 분모가 전체 평가 건수가
-      되도록 하기 위함이다.
+    두 상한을 한 번에 적용한다(질량 보존·로그 1건):
+      - **순수 유보**: 관심도 "낮음"만 (C3 현행). 다른 수준은 순수 유보 상한 없음.
+      - **복합 라벨**(중도+유보 한 보기): **전 관심도** — COMPOSITE_CAP_BY_LEVEL
+        (티어 값의 단일 출처는 reserve_cap.py). 보기 라벨이 683/684 Q1처럼
+        '어느 쪽도 아니다 / 잘 모르겠다(의견 유보)'인 경우다.
+      - **정당 지지 문항은 복합 상한 제외** — 무당은 실제 응답 범주이고
+        683에선 오히려 부족하다(①-A가 늘리는 방향). 역할 판정은
+        party_balance.is_party_question.
+
+    상한 대상(순수·복합)이 없는 문항·수준은 (probs, None)을 반환하고 로그도
+    남기지 않는다 — 기존 배선 계약(낮음만 로그)을 유지하기 위함이다.
     """
-    if level != "낮음":
-        return probs, None
-    cap = cap_for_level("낮음")
     qtype = get_question_type(q["type"])
-    capped, info = apply_reserve_cap(probs, qtype.options_for(q), cap)
+    options = qtype.options_for(q)
+    pure_cap = cap_for_level("낮음") if level == "낮음" else NO_CAP
+    composite_cap = None
+    if (not is_party_question(q)) and composite_labels(options):
+        composite_cap = composite_cap_for_level(level)
+    if pure_cap >= NO_CAP and composite_cap is None:
+        return probs, None
+    capped, info = apply_reserve_cap(probs, options, pure_cap,
+                                     composite_cap=composite_cap)
     log = getattr(ctx, "cap_log", None)
     if log is None:
         log = ctx.cap_log = []

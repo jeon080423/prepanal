@@ -108,6 +108,39 @@ RESERVE_CAP_BY_LEVEL = {
 # 관심도 정보가 없는 응답자(기존 프로젝트·수동 페르소나)에게 쓸 기본 상한.
 DEFAULT_RESERVE_CAP = 0.14
 
+# ---------------------------------------------------------------------------
+# 복합 라벨 전용 상한 티어 (4차 릴리스 ②)
+#
+# '어느 쪽도 아니다 / 잘 모르겠다(의견 유보)'처럼 **한 보기에 중도(실질)와
+# 유보가 함께 있는** 복합 라벨은 위 NONOPINION_SUBSTANTIVE로 먼저 분류되어
+# pure 목록이 비고, 상한이 걸릴 수 있는 경로 자체가 없었다(Q1 유보 18.3% vs
+# 실제 10%). 683 Q1 절대편차의 53%가 이 한 보기다.
+#
+# 그래서 복합 라벨에만 별도 티어를 둔다:
+#   - 적용 범위: 전 관심도 수준 (순수 유보는 현행 — 낮음만)
+#   - 정당 지지 문항은 제외 (무당은 실제 응답 범주이고 683에선 오히려 부족)
+#   - 값은 구조 가정값(반복 직무평가에서 '중도+모름' 합계가 통상 10~20%대).
+#     683 실측 10%를 넣지 않는다 — 벤치마크 과적합이다.
+# ---------------------------------------------------------------------------
+COMPOSITE_CAP_BY_LEVEL = {
+    "높음": 0.10,
+    "보통": 0.14,
+    "낮음": 0.20,
+}
+
+# 관심도 정보가 없는 응답자에게 쓸 복합 라벨 기본 상한.
+DEFAULT_COMPOSITE_CAP = 0.14
+
+# 복합 라벨 판정: '중도성' 마커와 순수 유보 마커가 **한 보기에 함께** 있어야 한다.
+# 중도성 마커만 있으면('어느 쪽도 아니다' 단독) 실질 선택지이므로 상한 대상이
+# 아니고, 유보 마커만 있으면('잘 모르겠다') 순수 유보 경로가 처리한다.
+COMPOSITE_POSITION_MARKERS = (
+    "어느 쪽도 아니다",
+    "어느쪽도 아니다",
+    "어느 쪽도 아님",
+    "중도적",
+)
+
 # 상한을 끄는 값. 이 값 이상이면 사실상 무제한.
 NO_CAP = 1.0
 
@@ -186,6 +219,40 @@ def cap_for_level(level: str | None,
     return float(table.get(str(level), default))
 
 
+def is_composite_label(
+    option: str,
+    markers: tuple[str, ...] = PURE_RESERVE_MARKERS,
+    nonopinion_markers: tuple[str, ...] = NONOPINION_SUBSTANTIVE_MARKERS,
+) -> bool:
+    """보기 라벨이 **복합 라벨**(중도 성분 + 유보 성분)인지 판정한다.
+
+    True인 예: '어느 쪽도 아니다 / 잘 모르겠다(의견 유보)' (683/684 Q1)
+    False인 예: '잘 모르겠다(의견 유보)'(순수 유보), '어느 쪽도 아니다'(중도만),
+                '지지하는 정당 없다 / 잘 모르겠다'(무당 — 실제 응답 범주)
+    """
+    text = str(option or "")
+    if not any(m in text for m in COMPOSITE_POSITION_MARKERS):
+        return False
+    return any(m in text for m in markers)
+
+
+def composite_labels(
+    options: list[str],
+    markers: tuple[str, ...] = PURE_RESERVE_MARKERS,
+    nonopinion_markers: tuple[str, ...] = NONOPINION_SUBSTANTIVE_MARKERS,
+) -> list[str]:
+    """보기 목록에서 복합 라벨만 골라 원래 순서대로 반환한다."""
+    return [o for o in options if is_composite_label(o, markers, nonopinion_markers)]
+
+
+def composite_cap_for_level(level: str | None,
+                            caps: dict[str, float] | None = None,
+                            default: float = DEFAULT_COMPOSITE_CAP) -> float:
+    """정치 관심도 수준 → 복합 라벨 확률 상한(비중). 모르는 수준이면 기본값."""
+    table = caps if caps is not None else COMPOSITE_CAP_BY_LEVEL
+    return float(table.get(str(level), default))
+
+
 def substantive_gain_ratios(
     before: dict[str, float],
     after: dict[str, float],
@@ -215,11 +282,18 @@ def apply_reserve_cap(
     cap: float,
     markers: tuple[str, ...] = PURE_RESERVE_MARKERS,
     nonopinion_markers: tuple[str, ...] = NONOPINION_SUBSTANTIVE_MARKERS,
+    composite_cap: float | None = None,
 ) -> tuple[dict[str, float], dict]:
     """순수 유보 확률 비중이 상한을 넘으면 초과분을 비유보 보기에 비례 재배분한다.
 
     실질 비의견 보기('지지하는 정당 없다', '어느 쪽도 아니다' 등)는 상한 대상이
     아니며, 재분배 대상(비유보)으로 포함된다.
+
+    4차 릴리스 ②(복합 라벨): 순수 유보가 **없고** composite_cap이 주어지면,
+    복합 라벨('어느 쪽도 아니다 / 잘 모르겠다(의견 유보)')을 상한 대상으로
+    삼는다. 이때도 초과분은 비대상 보기에 원래 확률 비율대로 재배분한다
+    (방향성 재배분은 측정상 더 나쁘다 — 설계 문서 §2.2). 순수 유보가 하나라도
+    있으면 기존 동작(순수 유보만 상한)을 그대로 유지한다.
 
     Args:
         probs:   {보기: 확률}. 0~1 범위가 아니어도 된다(정규화 전 분포 허용).
@@ -227,6 +301,8 @@ def apply_reserve_cap(
         cap:     유보(순수) 확률 **비중**의 상한 (0~1).
         markers: 순수 유보 보기 판정 마커.
         nonopinion_markers: 실질 비의견 보기 판정 마커.
+        composite_cap: 복합 라벨 확률 **비중**의 상한. None(기본)이면 복합
+                       라벨 상한 미적용 — 기존 호출부 동작 불변.
 
     Returns:
         (new_probs, info)
@@ -247,6 +323,9 @@ def apply_reserve_cap(
             "nonopinion_excluded": list[str], 상한에서 빠진 실질 비의견 보기
             "redistribution_spread": float,  비유보 보기별 증가율의 최대 편차
                                              (비례면 0)
+            "capped_kind": str,      "pure" | "composite" | "" (미적용)
+            "composite_before": float, 복합 라벨 합(적용 전, 질량)
+            "composite_after": float,  복합 라벨 합(적용 후, 질량)
         }
     """
     result = {o: max(0.0, float(probs.get(o, 0) or 0)) for o in options}
@@ -263,22 +342,36 @@ def apply_reserve_cap(
         "moved_share": 0.0,
         "nonopinion_excluded": [],
         "redistribution_spread": 0.0,
+        "capped_kind": "",
+        "composite_before": 0.0,
+        "composite_after": 0.0,
     }
 
     pure = reserve_options(options, markers, nonopinion_markers)
     nonopinion = substantive_nonopinion_options(options, markers, nonopinion_markers)
-    substantive = [o for o in options if o not in pure]
+    # 복합 라벨은 순수 유보가 없을 때만 상한 대상이다(순수 유보 우선).
+    composite = (composite_labels(options, markers, nonopinion_markers)
+                 if (composite_cap is not None and not pure) else [])
+    target = pure or composite
+    capped_kind = "composite" if composite else ("pure" if pure else "")
+    active_cap = float(composite_cap) if composite else float(cap)
+    substantive = [o for o in options if o not in target]
     total = sum(result.values())
-    reserve_before = sum(result[o] for o in pure)
+    reserve_before = sum(result[o] for o in target)
+    composite_before = sum(result[o] for o in composite)
     share_before = (reserve_before / total) if total > 0 else 0.0
-    info["nonopinion_excluded"] = list(nonopinion)
+    info["nonopinion_excluded"] = [o for o in nonopinion if o not in target]
     info["total"] = total
     info["reserve_before"] = reserve_before
     info["reserve_after"] = reserve_before
     info["reserve_share_before"] = share_before
     info["reserve_share_after"] = share_before
+    info["capped_kind"] = capped_kind
+    info["composite_before"] = composite_before
+    info["composite_after"] = composite_before
+    info["cap"] = active_cap
 
-    if not pure:
+    if not target:
         # 실질 비의견 보기만 있는 문항(무당·중도가 실제 선택지)은 상한 제외.
         info["reason"] = ("only_nonopinion_substantive" if nonopinion
                           else "no_reserve_option")
@@ -286,14 +379,14 @@ def apply_reserve_cap(
     if not substantive:
         info["reason"] = "no_substantive_option"
         return result, info
-    if cap >= NO_CAP:
+    if active_cap >= NO_CAP:
         info["reason"] = "cap_disabled"
         return result, info
     if total <= 0:
         info["reason"] = "empty_distribution"
         return result, info
 
-    target_share = max(0.0, float(cap))
+    target_share = max(0.0, active_cap)
     if share_before <= target_share + EPS:
         info["reason"] = "under_cap"
         return result, info
@@ -304,14 +397,14 @@ def apply_reserve_cap(
         info["reason"] = "no_substantive_mass"
         return result, info
 
-    # 질량 보존: 유보를 target_share * total까지 줄이고, 같은 질량을 옮긴다.
+    # 질량 보존: 대상을 target_share * total까지 줄이고, 같은 질량을 옮긴다.
     target_mass = target_share * total
     excess = reserve_before - target_mass
     snapshot = dict(result)
 
-    # 순수 유보: 여러 개면 원래 비율을 유지하며 목표 질량까지 축소.
+    # 순수 유보(또는 복합 라벨): 여러 개면 원래 비율을 유지하며 목표 질량까지 축소.
     scale = target_mass / reserve_before
-    for o in pure:
+    for o in target:
         result[o] = snapshot[o] * scale
 
     # 초과분: 비유보 보기의 **원래 확률 비율 그대로** 비례 재배분.
@@ -324,10 +417,11 @@ def apply_reserve_cap(
     info["redistribution_spread"] = (max(ratios) - min(ratios)
                                      if len(ratios) > 1 else 0.0)
 
-    reserve_after = sum(result[o] for o in pure)
+    reserve_after = sum(result[o] for o in target)
     info["capped"] = True
     info["reserve_after"] = reserve_after
     info["reserve_share_after"] = (reserve_after / total) if total > 0 else 0.0
+    info["composite_after"] = sum(result[o] for o in composite)
     info["moved"] = excess
     info["moved_share"] = (excess / total) if total > 0 else 0.0
     info["reason"] = "capped"
@@ -345,16 +439,25 @@ def summarize_cap_log(infos: list[dict]) -> dict:
          "이동 질량 합계": float, "평균 유보(적용 전)": float,
          "평균 유보(적용 후)": float,
          "실질 비의견 제외 건수": int,
-         "재분배 편차(최대)": float}
+         "재분배 편차(최대)": float,
+         "복합 상한 적용 건수": int, "복합 이동 질량": float,
+         "순수 상한 적용 건수": int}
     """
     total = len(infos)
     capped = [i for i in infos if i.get("capped")]
     applied = len(capped)
     nonopinion = [i for i in infos if i.get("nonopinion_excluded")]
+    # 4차 ②: 복합 라벨 전용 상한 집계 (기존 키는 그대로 — 상한 적용 건수에는 포함).
+    composite = [i for i in capped if i.get("capped_kind") == "composite"]
     return {
         "상한 적용 건수": applied,
         "상한 적용 비율": round(applied / total, 4) if total else 0.0,
         "이동 질량 합계": round(sum(float(i.get("moved", 0.0)) for i in capped), 6),
+        "복합 상한 적용 건수": len(composite),
+        "복합 이동 질량": round(
+            sum(float(i.get("moved", 0.0)) for i in composite), 6),
+        "순수 상한 적용 건수": len(
+            [i for i in capped if i.get("capped_kind") != "composite"]),
         "평균 유보(적용 전)": (
             round(sum(float(i.get("reserve_before", 0.0)) for i in infos) / total, 6)
             if total else 0.0),

@@ -599,6 +599,11 @@ def format_cap_summary(summary: dict | None) -> str:
             f"평균 유보 {before:.3f} → {after:.3f}")
     if exempt > 0:
         text += f" · 실질 비의견 제외 {exempt}건"
+    # 4차 ②: 복합 라벨 전용 상한 (정당 지문 제외, 전 관심도).
+    composite = int(_num("복합 상한 적용 건수", int))
+    if composite > 0:
+        comp_moved = _num("복합 이동 질량", float)
+        text += f" · 복합 상한 {composite}건·이동 {comp_moved:.3f}"
     return text
 
 
