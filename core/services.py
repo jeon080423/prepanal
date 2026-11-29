@@ -25,10 +25,12 @@ from config import (DEFAULT_BATCH_SIZE, METHODOLOGY_NOTE,
                     STRATEGY_ORDER)
 from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, IDEOLOGY_SOURCE,
                           INTEREST_LEVELS, JOINT_SOURCE)
+# 진단·표시 헬퍼 (PR 4차 ③의 format_execution_summary). 알파벳 순서를 지켜
+# 다른 PR의 같은 구역 import 삽입과 충돌하지 않게 한다.
+from .diagnostics import format_execution_summary
 from .persona import (attach_political_axes, load_nemotron_extract,
                       sample_nemotron_personas, sample_persona,
                       sample_political_axes_pair, sample_political_interest)
-from .diagnostics import format_execution_summary
 from .question_types import get_question_type
 from .reserve_cap import summarize_cap_log
 from .strategies import (GenerationContext, get_strategy, select_strategy)
