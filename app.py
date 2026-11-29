@@ -425,7 +425,7 @@ def _step_completion() -> dict[int, bool]:
 # 이론적 배경 (팝업 다이얼로그)
 # ----------------------------------------------------------------------------
 def _render_theory_content():
-    """모델 상세 설명 + 대표성 — 이론적 배경 본문 (다이얼로그·모델·대표성 안내 페이지 공용)."""
+    """모델 상세 설명 + 대표성 — 이론적 배경 본문 (다이얼로그·모델 대표성 페이지 공용)."""
     st.caption("합성응답자(Synthetic Respondents) 방법론의 이론적 기초")
 
     st.subheader("1. 합성응답자란?")
@@ -597,9 +597,9 @@ def theory_dialog():
     _render_theory_content()
 
 def _render_product_page():
-    """모델·대표성 안내 페이지 — 모델 상세 설명 + 대표성.
+    """모델 대표성 페이지 — 모델 상세 설명 + 대표성.
 
-    랜딩 네비 '모델·대표성 안내'와 앱 주 메뉴에서 들어온다. 로그인 여부와 무관하게 보인다.
+    랜딩 네비 '모델 대표성'와 앱 주 메뉴에서 들어온다. 로그인 여부와 무관하게 보인다.
     """
     # 상단: 뒤로 + 앱으로/로그인 — 양쪽 버튼을 같은 너비·같은 높이로 맞춤
     c_back, c_spacer, c_go = st.columns([1, 4, 1], vertical_alignment="center")
@@ -621,7 +621,7 @@ def _render_product_page():
     st.markdown(
         '<div style="padding: 0.4rem 0 0.2rem 0;">'
         '<div style="font-size:2rem; font-weight:800; line-height:1.3; letter-spacing:-0.02em; color:#17242C;">'
-        "PrePanel 모델·대표성 안내</div>"
+        "PrePanel 모델 대표성</div>"
         '<div style="font-size:1.02rem; line-height:1.65; color:#5A6E6B; margin-top:0.6rem;">'
         "모델과 대표성 — 합성응답자가 어떻게 만들어지고, 얼마나 모집단을 닮았는지</div>"
         "</div>",
@@ -665,6 +665,52 @@ def _render_product_page():
         "단, **대표성이 좋아졌다고 응답 정확도가 좋아졌다는 뜻은 아닙니다.** "
         "패널 구성이 모집단을 닮았다는 것과, 그 패널이 실제 사람처럼 응답한다는 것은 별개의 문제입니다. "
         "(Pew Research: 합성응답자 평균 12%p 오차)"
+    )
+    st.divider()
+    # 캘리브레이션 — 실제 조사와 대조한 검증 기록 (원본: prepanel-docs/calibration-journey.md)
+    st.markdown(
+        '<div style="font-size:1.35rem; font-weight:800; letter-spacing:-0.02em; color:#17242C; margin:0.4rem 0 0.8rem 0;">'
+        "캘리브레이션 — 실제 조사와 대조한 기록</div>"
+        '<div style="font-size:1rem; line-height:1.65; color:#17242C;">'
+        "합성 응답이 실제 사람 응답과 얼마나 가까운지, 공개된 주간 여론조사 실측과 직접 대조해 측정하고 있습니다. "
+        "통과한 수치만 보여주지 않습니다. 틀렸던 기록까지 있는 그대로 공개합니다.</div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        "**검증 방법** — 생성 모델 gemini-3.5-flash-lite 고정 · 회차당 합성 300명 vs 실제 n=1,000~1,001 · "
+        "판정선을 측정 전에 먼저 정하고 통과/미달로만 말한다 · 개발셋(2026-11-20 조사)에서 기준을 세우고 "
+        "홀드아웃(2026-11-27 조사)에서 검증한다. 한 회차에서만 좋아지는 개선은 과적합으로 본다. "
+        "30명 파일럿에서는 평균 MAE 14.7%p였고, 300명으로 늘리자 7.0%p로 줄었다."
+    )
+    st.markdown(
+        "| 검증 회차 | 평균 MAE | Q2 TVD | 1순위 일치 | 판정 |\n"
+        "|---|---|---|---|---|\n"
+        "| 2026-11-27 조사 베이스라인 | 7.0%p | 25.8%p | 3/5 | 기준 없음 |\n"
+        "| 2026-11-27 조사 C2 | 3.4%p | 9.5%p | 4/5 | 통과 |\n"
+        "| 2026-11-20 조사 C3 | 3.88%p | 11.8%p | 3/4 | 4/4 통과 |\n"
+        "| 2026-11-27 조사 C3 | 5.1%p | 16.5%p | 3/5 | 종합 FAIL |\n"
+        "| 2026-11-20 조사 4차 | 3.46%p | 7.83%p | 2/4 | MAE·TVD 통과 |\n"
+        "| 2026-11-27 조사 4차 | 4.51%p | 5.83%p | 3/5 | MAE·1순위 미달 |\n"
+        "| 2026-11-20 조사 5차 | 2.65%p | 10.5%p | 3/4 | 판정선 3개 전부 PASS |\n"
+        "| 2026-11-27 조사 5차 | 3.92%p | 6.8%p | 3/5 | MAE·1순위 미달 |"
+    )
+    st.markdown(
+        "평균 MAE는 문항별 합성 분포와 실제 분포의 차이(절댓값) 평균(%p), Q2 TVD는 정당 지지도 분포 거리, "
+        "1순위 일치는 합성 1위 답과 실제 1위 답이 같은 문항 수입니다. 낮을수록 실제와 가깝습니다."
+    )
+    st.markdown(
+        "**실패와 한계** — 2026-11-27 조사 C3는 종합 FAIL이었습니다. 개발셋(2026-11-20 조사)에서 좋아진 것이 홀드아웃(2026-11-27 조사)에서는 "
+        "나빠졌습니다(평균 MAE 3.88 → 5.1%p). 한 회차에만 맞춘 개선은 과적합입니다. "
+        "2026-11-20 조사 C3 수정은 Q2 TVD 12.5%p로 판정선(12.0%p)을 0.5%p 넘겨 미달했습니다. "
+        "찬반 2개 보기 문항에서는 합성 분포가 50:50 근처로 몰리는 경향이 있습니다. "
+        "비정치 문항의 정확도는 아직 낮습니다(2026-10-30 조사 평균 MAE 6.1%p). "
+        "5차에서는 Q2가 정치 블록 표를 그대로 따릅니다. 표의 민주/국힘 방향이 실제와 반대여서 두 호 모두 "
+        "Q2 1순위가 뒤집혔습니다(2026-11-20 조사 민주 26.0 vs 국힘 30.7, 실제 36 vs 28). "
+        "2026-11-27 조사는 Q3 한 문항(8.9%p)이 MAE 미달분의 대부분입니다."
+    )
+    st.markdown(
+        "**다음 검증** — 다음 주간 조사(12월 4일 발표 예상)를 발표 후 홀드아웃으로 검증합니다. "
+        "새 검증 결과가 나오면 이 페이지의 수치도 함께 갱신합니다."
     )
     st.divider()
     # 모델 상세 설명 (이론적 배경 본문 재사용)
@@ -1628,7 +1674,7 @@ def _render_landing():
     )
     # 상단 네비: 로고 + 메뉴 + 로그인만 ('무료로 시작하기' 버튼 삭제)
     # 네비 4개 항목을 하나의 HTML 블록으로 통일해 줄·폰트를 맞춤.
-    # '모델·대표성 안내'는 쿼리파라미터 링크(?page=product)로 상세 페이지로 이동,
+    # '모델 대표성'는 쿼리파라미터 링크(?page=product)로 상세 페이지로 이동,
     # 기능·요금제·문의는 섹션 앵커.
     nav_logo, nav_login = st.columns([6, 1], vertical_alignment="center")
     with nav_logo:
@@ -1637,7 +1683,7 @@ def _render_landing():
             '<span style="font-size:22px; font-weight:800; color:#176F68; letter-spacing:-0.02em;">MetriX</span>'
             '<span style="font-size:18px; font-weight:800; color:#176F68;">PrePanel</span>'
             '<span style="font-size:14px;">'
-            '<a href="?page=product" style="color:#5A6E6B; text-decoration:none; margin-right:18px;">모델·대표성 안내</a>'
+            '<a href="?page=product" style="color:#5A6E6B; text-decoration:none; margin-right:18px;">모델 대표성</a>'
             '<a href="#pp-how" style="color:#5A6E6B; text-decoration:none; margin-right:18px;">기능</a>'
             '<a href="#pp-pricing" style="color:#5A6E6B; text-decoration:none; margin-right:18px;">요금제</a>'
             '<a href="#pp-contact" style="color:#5A6E6B; text-decoration:none;">문의</a>'
@@ -2050,7 +2096,7 @@ def ai_settings_dialog():
 def _render_header():
     """상단 헤더 (Qualtrics 카피) — 로고 + 더보기 팝오버 + 저장 + 도움말 + 내 계정.
 
-    더보기 메뉴는 3개만 둔다: 모델·대표성 안내 + 프로젝트 관리·업데이트 기록
+    더보기 메뉴는 3개만 둔다: 모델 대표성 + 프로젝트 관리·업데이트 기록
     (별도 페이지로 이동). 단계 이동은 스테퍼가 유일한 수단이다 (A안).
     내 계정: AI 설정 다이얼로그 + 로그아웃 + 액세스 코드 확인 표시.
     알림 종·전환기는 해당 기능이 없어 넣지 않는다.
@@ -2120,7 +2166,7 @@ def _render_header():
             use_container_width=True,
         ):
             # 단계 이동 항목은 두지 않는다 — 단계 이동은 스테퍼가 유일한 수단이다 (A안).
-            if st.button("모델·대표성 안내", key="btn_mainmenu_product", use_container_width=True):
+            if st.button("모델 대표성", key="btn_mainmenu_product", use_container_width=True):
                 st.session_state["show_product"] = True
                 st.query_params["page"] = "product"
                 st.rerun()
@@ -3585,7 +3631,7 @@ if not projects:
         st.stop()
 
 # 상단 메뉴별 페이지 분할 (페이지 상태 방식) — 현재 페이지만 본문에 렌더링한다.
-# 5개 단계 + 모델·대표성 안내 + 프로젝트 관리 + 업데이트 기록 = 8개 페이지. 스테퍼는 상단에 유지된다.
+# 5개 단계 + 모델 대표성 + 프로젝트 관리 + 업데이트 기록 = 8개 페이지. 스테퍼는 상단에 유지된다.
 _step_fns = {"step1": step1, "step2": step2, "step3": step3, "step4": step4, "step5": step5}
 _current_page = store.get("page") or "step1"
 if _current_page == "projects":

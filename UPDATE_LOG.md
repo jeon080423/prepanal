@@ -32,7 +32,7 @@
 ## 2026-11-28
 
 - **묶음 수정: 파싱 재시도·Gemini thinking·조건부 연동·저장소 플립·배치 재개·키 라운드로빈 (2026-11-28)**
-  - 배경: 갤럽 684호 300명 베이스라인이 8회 전부 실패. 원인 2가지 코드 확인 — (1) strategies.py의 parse_json_array가 재시도 try 밖에 있어 파싱 실패 1회면 실행 전체 중단, (2) providers.py GeminiProvider._call_rest가 generationConfig에 temperature만 보내 thinkingConfig·maxOutputTokens·finishReason 검사가 없어 3.x thinking 토큰이 출력 예산 잠식 시 빈/절단 응답.
+  - 배경: 기존 주간 여론조사 300명 베이스라인이 8회 전부 실패. 원인 2가지 코드 확인 — (1) strategies.py의 parse_json_array가 재시도 try 밖에 있어 파싱 실패 1회면 실행 전체 중단, (2) providers.py GeminiProvider._call_rest가 generationConfig에 temperature만 보내 thinkingConfig·maxOutputTokens·finishReason 검사가 없어 3.x thinking 토큰이 출력 예산 잠식 시 빈/절단 응답.
   - (1) 파싱 재시도: `_call_with_retry()` 헬퍼 신설 — LLM 호출 + parse_json_array를 try 안에서 최대 3회 재시도. elicitation·precision·open_ended(동일 결함) 전부 적용.
   - (2) Gemini thinking: generationConfig에 thinkingConfig `{"thinkingLevel": "LOW"}` + maxOutputTokens 8192 추가(temperature 유지). finishReason MAX_TOKENS·빈 candidates·빈 parts·토큰 상한 도달 시 재시도 가능 오류를 던져 키/모델 폴백이 탐. `LOW` 수용 여부는 실제 API 실측 전(300명 실행 전 스모크 호출 권장).
   - (3) (b) ConditionalElicitationStrategy 신규 (`core/strategies.py`, 레지스트리 등록): 앵커 문항(지지정당·이념 성향) 먼저 분포추출 → 앵커 답변을 페르소나 텍스트에 부착 → 나머지 문항만 2차 호출로 앵커 조건부 확률 추정. 캐시 키에 앵커 포함. 학습 분포 문항은 조건부 prior로 처리, 없는 문항만 LLM 호출. (a) 프롬프트 확장(`_build_dist_prompt(anchor_conditional=True)`)은 2차 호출 실패 시 폴백. `config.py` STRATEGY_ORDER에 "conditional" 추가(순서 ["learned","precision","conditional","elicitation","open_ended"] — precision 앞에 두면 고정밀 모드 가려짐). 앵커 없으면 일반 분포추출과 동일 동작.
