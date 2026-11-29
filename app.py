@@ -26,7 +26,9 @@ from config import (AGE_BANDS, APP_TITLE, DEFAULT_PERSONA, DISCLAIMER,
                     NEMOTRON_EXTRACT_VERSION, NEMOTRON_FACETS,
                     NEMOTRON_FACET_LABELS, NEMOTRON_PROVINCES, PERSONA_SOURCES,
                     PROVIDER_SPECS, REGION_MAP, SAMPLE_XLSX_PATH,
-                    YOUTH_SOURCE_NOTE)
+                    YOUTH_PROMPT_VARIANTS, YOUTH_SOURCE_NOTE)
+from core.youth_prompt import (YOUTH_PROMPT_VARIANT_NAMES,
+                               normalize_youth_prompt_variant)
 # ----------------------------------------------------------------------------
 # 시간 기준: 앱에서 만드는 모든 시각은 KST (B-2)
 # Streamlit Cloud 서버는 UTC라 datetime.now()를 그대로 쓰면 저장 시각이
@@ -391,6 +393,36 @@ def _generation_inputs() -> tuple[str, str, dict | None]:
     else:
         dims = store.get("persona_dims")
     return source, respondent_mode, dims
+
+
+# ---------------------------------------------------------------------------
+# 청소년 프롬프트 변형 (이슈 #32) — 라이브 A/B 실행 경로
+# ---------------------------------------------------------------------------
+def resolve_youth_prompt_variant(respondent_mode: str) -> tuple[str, str]:
+    """`?ypv=` 쿼리 파라미터로 청소년 프롬프트 변형을 고른다 (이슈 #32).
+
+    Returns:
+        (variant, 경고문) — variant는 'off'·'A'·'B'·'C'. 경고문은 모르는
+        값이 왔을 때만 비어있지 않다(조용히 다른 조로 도는 것을 막는다).
+
+    청소년 모드에서만 유효하다. 성인 모드에서 값이 왔으면 무시하고
+    off를 쓰며, 이때도 경고를 남긴다(적용되지 않았다고 알린다).
+    쿼리 파라미터가 없는 기본 동작은 off다.
+    """
+    raw = st.query_params.get("ypv")
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else None
+    try:
+        variant = normalize_youth_prompt_variant(raw)
+    except ValueError:
+        return "off", (
+            f"?ypv= 값 {raw!r}을(를) 알 수 없어 기준선(off)으로 실행합니다 "
+            f"(허용: {', '.join(YOUTH_PROMPT_VARIANT_NAMES)}).")
+    if respondent_mode != "youth" and variant != "off":
+        return "off", (
+            f"?ypv={variant}는 청소년 모드에서만 적용됩니다 — "
+            "이 실행은 성인 모드이므로 기준선(off)으로 실행합니다.")
+    return variant, ""
 
 
 def _persona_configured() -> bool:
@@ -3282,6 +3314,17 @@ def step4():
             "청소년 모드로 생성합니다 — 정치 축·유보 상한·앵커 조건부 추출 "
             "없이 구조화 프로필만 씁니다. 내부 검증 전용입니다."
         )
+    # 청소년 프롬프트 변형 (#32): 라이브 A/B는 ?ypv=off|A|B|C 쿼리
+    # 파라미터로 조를 고른다. 기본값 off라 일반 실행은 현행과 같다.
+    _youth_variant, _variant_warning = resolve_youth_prompt_variant(
+        _respondent_mode)
+    if _variant_warning:
+        st.warning(_variant_warning)
+    if _youth_variant != "off":
+        st.caption(
+            "청소년 프롬프트 변형: "
+            f"{_youth_variant} · {YOUTH_PROMPT_VARIANTS.get(_youth_variant, '')}"
+            " (실험 — A/B 실행 전용)")
 
     n = st.number_input(
         f"생성할 응답자 수 (최대 {MAX_RESPONDENTS}명)",
@@ -3344,7 +3387,9 @@ def step4():
                                    else None),
             nemotron_region_level=store.get("nemotron_region_level")
             or "region",
-            nemotron_facets=store.get("nemotron_facets"))
+            nemotron_facets=store.get("nemotron_facets"),
+            respondent_mode=_respondent_mode,
+            youth_prompt_variant=_youth_variant)
         _resume_ok = checkpoint_matches(_resume_cp, _resume_fp)
         if _resume_ok:
             st.info("⏸️ " + format_checkpoint_status(_resume_cp))
@@ -3418,6 +3463,7 @@ def step4():
                     use_precision=store.get("use_precision"),
                     persona_source=store.get("persona_source") or "nemotron",
                     respondent_mode=_respondent_mode,
+                    youth_prompt_variant=_youth_variant,
                     nemotron_quotas=store.get("nemotron_quotas"),
                     nemotron_count_quotas=(store.get("nemotron_count_quotas")
                                            if store.get("nemotron_quota_mode") == "count"

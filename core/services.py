@@ -26,7 +26,7 @@ from config import (DEFAULT_BATCH_SIZE, METHODOLOGY_NOTE,
                     QUESTIONNAIRE_PARSE_CHUNK_CHARS,
                     QUESTIONNAIRE_PARSE_OVERLAP_CHARS, SAMPLE_Q_PATH,
                     STRATEGY_ORDER, YOUTH_MODE_LABEL, YOUTH_PROFILE_DIM_ORDER,
-                    YOUTH_SOURCE_NOTE)
+                    YOUTH_PROMPT_VARIANTS, YOUTH_SOURCE_NOTE)
 from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, IDEOLOGY_SOURCE,
                           INTEREST_LEVELS, JOINT_SOURCE)
 # 진단·표시 헬퍼 (PR 4차 ③의 format_execution_summary). 알파벳 순서를 지켜
@@ -43,6 +43,7 @@ from .reserve_cap import summarize_cap_log
 from .strategies import (GenerationContext, get_strategy, select_strategy)
 from .youth_persona import (sample_youth_personas,
                             youth_profile_columns)
+from .youth_prompt import normalize_youth_prompt_variant
 
 # ----------------------------------------------------------------------------
 # 설문 문항 관리
@@ -530,6 +531,8 @@ def build_checkpoint_fingerprint(
     nemotron_count_quotas: dict | None = None,
     nemotron_region_level: str = "region",
     nemotron_facets=None,
+    respondent_mode: str = "adult",
+    youth_prompt_variant: str = "off",
 ) -> dict:
     """재개 가능 여부를 판정하는 생성 조건 지문.
 
@@ -540,6 +543,10 @@ def build_checkpoint_fingerprint(
     (C-1 수정: persona_dims·학습 분포 값·트랜스크립트 본문·facets는
     이전 지문에서 빠져 있어, 조건이 바뀐 채로 이어서 진행하면 앞 배치는
     구 조건·뒷 배치는 신 조건으로 섞이는 조용한 오염이 생겼다.)
+
+    청소년 프롬프트 변형(이슈 #32)은 **`youth` + 비-off일 때만** 키를
+    넣는다. 기존 성인·청소년(off) 체크포인트의 지문 키 집합이 그대로라
+    이전 진행을 이어받을 수 있다(off는 현행 프롬프트와 같다).
     """
     qsig = [{"id": q.get("id"), "text": q.get("text"), "type": q.get("type"),
              "options": list(q.get("options") or []),
@@ -548,7 +555,7 @@ def build_checkpoint_fingerprint(
     n_int = int(n)
     bs_int = int(batch_size)
     total_batches = (n_int + bs_int - 1) // bs_int if n_int > 0 else 0
-    return {
+    fp = {
         "version": _CHECKPOINT_VERSION,
         "n": n_int,
         "batch_size": bs_int,
@@ -577,6 +584,14 @@ def build_checkpoint_fingerprint(
             "facets": sorted(nemotron_facets or []),
         }),
     }
+    # #32: 청소년 프롬프트 변형 — **youth + 비-off일 때만** 키를 넣는다.
+    # 기존 성인·청소년(off) 체크포인트는 키 집합이 그대로라 재개된다
+    # (off는 현행 프롬프트와 문자열이 같아 조건 차이가 없다).
+    if str(persona_source) == "youth" or str(respondent_mode) == "youth":
+        variant = normalize_youth_prompt_variant(youth_prompt_variant)
+        if variant != "off":
+            fp["youth_prompt_variant"] = variant
+    return fp
 
 
 def _checkpoint_problems(checkpoint, fingerprint: dict) -> list[str]:
@@ -923,6 +938,7 @@ class GenerationService:
         generate_fn=None,
         persona_source: str = "manual",
         respondent_mode: str = "adult",
+        youth_prompt_variant: str = "off",
         nemotron_quotas: dict | None = None,
         nemotron_count_quotas: dict | None = None,
         nemotron_region_level: str = "region",
@@ -985,6 +1001,15 @@ class GenerationService:
             raise ValueError(
                 "respondent_mode='youth'는 persona_source='youth'에서만 "
                 f"쓸 수 있습니다 (받은 persona_source: {persona_source!r}).")
+        # --- 청소년 프롬프트 변형 (#32) ---
+        # 등록되지 않은 값은 여기서 막는다(조용히 기준선으로 돌지 않는다).
+        # 청소년 모드가 아니면 off 외 값은 누설이므로 ValueError (설계 §7.2-T2).
+        youth_prompt_variant = normalize_youth_prompt_variant(
+            youth_prompt_variant)
+        if not is_youth and youth_prompt_variant != "off":
+            raise ValueError(
+                "youth_prompt_variant는 청소년 모드(persona_source='youth')"
+                f"에서만 쓸 수 있습니다 (받은 값: {youth_prompt_variant!r}).")
         # --- 배치 체크포인트: 지문 계산·검증 (워커 D) ---
         total_batches = (n + batch_size - 1) // batch_size if n > 0 else 0
         fingerprint = build_checkpoint_fingerprint(
@@ -996,7 +1021,9 @@ class GenerationService:
             nemotron_quotas=nemotron_quotas,
             nemotron_count_quotas=nemotron_count_quotas,
             nemotron_region_level=nemotron_region_level,
-            nemotron_facets=nemotron_facets)
+            nemotron_facets=nemotron_facets,
+            respondent_mode=respondent_mode,
+            youth_prompt_variant=youth_prompt_variant)
         resume_from = 0
         checkpoint_rows: list[dict] = []
         branch_blanked: dict[str, int] = {}
@@ -1026,6 +1053,7 @@ class GenerationService:
             generate_fn=generate_fn,
             persona_source=persona_source,
             respondent_mode=respondent_mode,
+            youth_prompt_variant=youth_prompt_variant,
             nemotron_facets=(tuple(nemotron_facets)
                              if nemotron_facets is not None else None),
         )
@@ -1361,6 +1389,14 @@ class GenerationService:
 
         self.last_gen_meta = self._build_gen_meta(
             persona_source, nemotron_meta)
+        # #32: 청소년 프롬프트 변형 — A/B 조 라벨링을 5단계 메타에서
+        # 교차 확인할 수 있게 한 줄 남긴다(off도 남긴다 — 기준선 조도
+        # 실행됐다는 사실을 확인해야 한다). 성인 모드에는 넣지 않는다.
+        if is_youth:
+            _variant_label = YOUTH_PROMPT_VARIANTS.get(youth_prompt_variant)
+            self.last_gen_meta["청소년 프롬프트 변형"] = (
+                f"{youth_prompt_variant} · {_variant_label}"
+                if _variant_label else youth_prompt_variant)
         # 4차 ①-A: 군소 상한 계측을 생성 기록에도 한 줄로 남긴다
         # (app.py metric은 문대리 3줄 — format_party_balance를 metric으로 표시).
         if _party_balancers:

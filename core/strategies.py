@@ -38,6 +38,7 @@ from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
 from .reserve_cap import (NO_CAP, apply_reserve_cap, cap_for_level,
                           composite_cap_for_level, composite_labels)
 from .youth_persona import youth_persona_to_text
+from .youth_prompt import youth_prompt_block
 
 
 class UnknownStrategyError(ValueError):
@@ -65,6 +66,10 @@ class GenerationContext:
     # 군소정당 상한, 조건부(앵커) 전략이 꺼진다 — 기본값이 "adult"라
     # 기존 호출부·테스트는 수정 없이 성인 경로 그대로다.
     respondent_mode: str = "adult"
+    # 청소년 프롬프트 변형 (#32): "off"(기본)·"A"·"B"·"C".
+    # 청소년 모드 + 비-off일 때만 `build_dist_prompt`가 블록을 덧붙인다.
+    # 성인 경로는 이 값과 무관하게 문자열이 바이트 동일하다(기본값 off).
+    youth_prompt_variant: str = "off"
     # Nemotron 측면 선택 (Phase 2): 프롬프트 조건으로 쓸 페르소나 측면.
     # None이면 기본값(요약+직업). 예: 식생활 조사면 family/culinary 추가.
     nemotron_facets: tuple[str, ...] | None = None
@@ -331,6 +336,33 @@ JSON 배열로만 출력하세요. 설명이나 코드펜스 없이 아래 형�
 - 프로필(연령·직업·지역 등)에 따라 현실적인 차이를 반영하세요."""
 
 
+def build_dist_prompt(ctx: GenerationContext,
+                      choice_questions: list[dict],
+                      persona_texts: list[str],
+                      anchor_conditional: bool = False) -> str:
+    """분포추출 프롬프트 + 청소년 모드 변형 블록 (#32).
+
+    청소년 모드(`ctx.respondent_mode == "youth"`)이고 변형이 off가
+    아닐 때만, `_build_dist_prompt` 결과 뒤에 **빈 줄 하나**를 두고
+    블록을 붙인다. 그 외(성인·청소년 off)는 `_build_dist_prompt`와
+    문자열이 **바이트 동일**하다 — 성인 경로 무변경을 테스트로 고정한다
+    (ADULT_GOLDEN_SHA256은 fake LLM이 프롬프트를 무시해 프롬프트
+    변경을 잡지 못한다).
+
+    변형은 `ctx.youth_prompt_variant`에서 읽는다. 등록되지 않은
+    값이면 youth_prompt_block이 ValueError를 낸다(조용히 기준선으로
+    돌지 않는다).
+    """
+    prompt = _build_dist_prompt(choice_questions, persona_texts,
+                                anchor_conditional)
+    if getattr(ctx, "respondent_mode", "adult") != "youth":
+        return prompt
+    block = youth_prompt_block(getattr(ctx, "youth_prompt_variant", "off"))
+    if not block:
+        return prompt
+    return f"{prompt}\n\n{block}"
+
+
 def _build_open_prompt(open_questions: list[dict],
                        persona_texts: list[str]) -> str:
     profiles = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(persona_texts))
@@ -440,7 +472,7 @@ class DistributionElicitationStrategy(GenerationStrategy):
         # LLM 호출 + JSON 파싱, 최대 3회 재시도 (파싱 실패도 재시도 대상)
         # 미매칭 질량 초과 시에도 check이 ValueError를 던져 재시도한다.
         parsed = _call_with_retry(
-            ctx, _build_dist_prompt(questions, ptexts), len(personas),
+            ctx, build_dist_prompt(ctx, questions, ptexts), len(personas),
             check=_make_unmatched_check(questions))
         out = []
         for i in range(len(personas)):
