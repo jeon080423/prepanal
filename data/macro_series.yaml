@@ -1,0 +1,177 @@
+# 거시·주택시장 지표 스펙 (4차 릴리스 ④-A)
+#
+# 이 파일은 **수집기(core/macro_indicators.py)와 사람이 함께 읽는 단일 출처**다.
+# 파이썬 코드에 표 ID를 흩지 않는다. 빌더(core/macro_context.py)는 이 파일을
+# 파싱하지 않는다 — 빌더가 쓰는 라벨·우선순위는 스냅샷 JSON의 순서다
+# (tests/test_macro_context.py가 둘의 일치를 확인한다).
+#
+# 값 원칙 (설계 문서 §4.2 ④-A (5))
+#   * 공식 발표에서 확인된 값만 쓴다. 없으면 항목을 빼고 사유를 남긴다.
+#   * 추정·보간·수기 채움 금지. 전년동월비는 두 기간 값이 모두 있을 때만 계산한다.
+#   * 원응답 캐시(data/cache/macro/)는 커밋하지 않는다. 확정 스냅샷만 커밋한다.
+
+version: 1
+owner: 피주임
+updated: "2026-11-29"
+
+snapshot:
+  dir: data/macro_context
+  filename: "<YYYY-MM>.json"        # as_of = 조사 기준월
+  commit: true                      # 재현성·오프라인 실행을 위해 커밋한다
+  raw_cache_dir: data/cache/macro   # 커밋 제외
+
+render:
+  max_lines: 6
+  max_chars: 400                    # 헤더·고정 문구 포함
+  min_items: 2                      # 이보다 적으면 블록 전체 생략
+  stale_months: 3                   # as_of가 조사 기준월보다 3개월 이상 낡으면 생략
+  priority:                         # 위에서부터 자른다(스냅샷 items 순서와 같아야 함)
+    - base_rate
+    - house_price_yoy
+    - jeonse_yoy
+    - apt_price_yoy_capital
+    - apt_price_yoy_seoul
+    - move_in_12m
+    - loan_regulation              # manual 마지막
+  footer: "이 지표를 참고해 현실적인 분포를 추정하세요. 특정 보기를 고르라는 지시가 아닙니다."
+
+# 항목 규칙: period ≤ as_of AND published_month ≤ as_of.
+# (2026-10 지수는 2026-11-16 공표이므로 as_of=2026-10 스냅샷에는 쓰지 않는다.)
+rules:
+  period_lte_as_of: true
+  published_month_lte_as_of: true
+  yoy_requires_both_periods: true
+  no_imputation: true
+  mask_secrets_in_logs: true        # URL·키 문자열 치환, 오류 본문 200자 절단
+
+series:
+  - key: base_rate
+    label: 한국은행 기준금리
+    short_label: 기준금리
+    provider: ecos
+    ref: {stat: "722Y001", cycle: D, item: "기준금리"}
+    unit: "%"
+    transform: month_end          # 월말값(월평균이 필요하면 별도 key)
+    status: candidate             # 구현 착수 시 프로브로 항목코드·주기 확정
+    source_name: 한국은행 ECOS
+    note: "금통위 결정일 기준. 2026년 7·8·11월 인상, 10월 동결."
+    verified:
+      - period: "2026-10"
+        value: "3.00%"
+        published_month: "2026-10"
+        evidence: https://eiec.kdi.re.kr/policy/materialView.do?num=289322
+      - period: "2026-11"
+        value: "3.25%"
+        published_month: "2026-11"
+        evidence: https://www.bok.or.kr/portal/bbs/P0000559/view.do?menuNo=200690&nttId=11067084
+
+  - key: house_price_yoy
+    label: 전국 주택매매가격지수 전년동월비
+    short_label: 전국 주택매매가격 YoY
+    provider: kosis
+    ref: {org_id: "408", tbl_id: "DT_30404_C012", obj: "전국·주택종합"}
+    unit: "%"
+    transform: yoy_from_index
+    status: cited                 # KOSIS 표 ID는 2차 집계 페이지 인용으로 확인, 원표 프로브 필요
+    source_name: 한국부동산원 전국주택가격동향조사
+    source_url: https://kosis.kr/statHtml/statHtml.do?orgId=408&tblId=DT_30404_C012
+    note: "기준시점 2026.6=100. 공표는 매월 중순(전월분)."
+    verified:
+      - period: "2026-09"
+        value: "+3.2%"
+        published_month: "2026-10"
+        evidence: https://www.currentq.kr/indicators/house-price-index
+      - period: "2026-10"
+        value: "+3.2%"
+        published_month: "2026-11"
+        evidence: https://www.currentq.kr/indicators/house-price-index
+
+  - key: jeonse_yoy
+    label: 전국 주택전세가격지수 전년동월비
+    short_label: 전국 전세가격 YoY
+    provider: kosis
+    ref: {org_id: "408", tbl_id: "DT_30404_C013", obj: "전국·주택종합"}
+    unit: "%"
+    transform: yoy_from_index
+    status: cited
+    source_name: 한국부동산원 전국주택가격동향조사
+    source_url: https://kosis.kr/statHtml/statHtml.do?orgId=408&tblId=DT_30404_C013
+    note: "아파트 전세(전국)는 2026-10 +5.0%로 따로 발표된다(KOSIS 408 DT_30404_C013 아파트)."
+    verified:
+      - period: "2026-09"
+        value: "+3.7%"
+        published_month: "2026-10"
+        evidence: https://www.currentq.kr/indicators/jeonse-price-index
+      - period: "2026-10"
+        value: "+3.8%"
+        published_month: "2026-11"
+        evidence: https://www.currentq.kr/indicators/jeonse-price-index
+
+  - key: apt_price_yoy_capital
+    label: 수도권 아파트 매매가격지수 전년동월비
+    short_label: 수도권 아파트 매매 YoY
+    provider: kosis
+    ref: {org_id: "408", tbl_id: "DT_30404_C012", obj: "수도권·아파트"}
+    unit: "%"
+    transform: yoy_from_index
+    status: unverified            # 전년동월비 값을 공식 발표에서 확인하지 못함
+    source_name: 한국부동산원 전국주택가격동향조사
+    source_url: https://kosis.kr/statHtml/statHtml.do?orgId=408&tblId=DT_30404_C012
+    note: >-
+      수도권 아파트 전년동월비는 확인하지 못해 스냅샷에서 제외했다(skipped: no_value).
+      한국부동산원 보도자료(2026-11-16, 2026-10분)에서 확인한 월간 변동률은 **경기
+      주택종합 +0.66%**(9월 0.63%→10월 0.66%)·경기 아파트 +0.87%·수도권 주택종합
+      +0.57%다. 모집단(수도권 아파트)이 다른 값도, 기간(월간)이 다른 값도 YoY 자리에
+      넣지 않는다. 출처: 한국부동산원 보도자료 「2026년 10월 전국주택가격동향조사」
+      (2026-11-16) — https://www.reb.or.kr/reb/na/ntt/selectNttInfo.do?bbsId=1154&mi=9565&nttSn=118245
+
+  - key: apt_price_yoy_seoul
+    label: 서울 아파트 매매가격지수 전년동월비
+    short_label: 서울 아파트 매매 YoY
+    provider: kosis
+    ref: {org_id: "408", tbl_id: "DT_30404_C012", obj: "서울·아파트"}
+    unit: "%"
+    transform: yoy_from_index
+    status: cited
+    source_name: 한국부동산원 전국주택가격동향조사
+    source_url: https://kosis.kr/statHtml/statHtml.do?orgId=408&tblId=DT_30404_C012
+    note: "수도권 전년동월비를 확인하지 못해 지역 대표로 서울 아파트를 쓴다(설계 §4.2 순위 4)."
+    verified:
+      - period: "2026-09"
+        value: "+11.7%"
+        published_month: "2026-10"
+        evidence: https://www.currentq.kr/indicators/apt-price-index-seoul
+      - period: "2026-10"
+        value: "+10.7%"
+        published_month: "2026-11"
+        evidence: https://www.currentq.kr/indicators/apt-price-index-seoul
+
+  - key: move_in_12m
+    label: 전국 아파트 입주물량(최근 12개월)
+    short_label: 전국 아파트 입주물량
+    provider: kosis
+    ref: {org_id: "116", tbl_id: "미확정", obj: "전국·아파트 준공"}
+    unit: 만호
+    transform: rolling_sum_12m
+    status: unverified
+    source_name: 국토교통부 주택건설실적(KOSIS)
+    note: >-
+      월별 준공·입주 실적 시계열을 공식 발표에서 확인하지 못해 스냅샷에서 제외했다
+      (skipped: no_value). 공표된 '입주예정물량'(한국부동산원·부동산114, 2026-08-31,
+      전국 2027년 22만6,953가구)은 **미래 예정치**여서 period ≤ as_of 규칙상 쓰지 않는다.
+
+manual:
+  - key: loan_regulation
+    label: 가계대출·DSR 규제
+    short_label: 가계대출·DSR 규제
+    reason_manual: API 없음 — 사람이 출처·발표일과 함께 기재한 것만 쓴다
+    source_name: 금융위원회
+    verified:
+      - published: "2026-08-14"
+        value: "규제지역 LTV 40%·은행 DSR 40% 유지, 스트레스 DSR 3단계"
+        evidence: https://www.korea.kr/news/policyNewsView.do?newsId=148970085
+        detail: >-
+          「부동산 시장 안정을 위한 금융 종합대책 ②」 — LTV(규제지역 40%/비규제 70%),
+          DSR(은행 40%·2금융 50%), 주택가격 구간별 주담대 총액한도(6억/4억/2억),
+          2026년 가계부채 총량 증가율 3% 관리. 스트레스 DSR 3단계는 '26.7.1~12.31
+          수도권·규제지역 주담대 +3.0%p(은행연합회 2026-06-30 공시).

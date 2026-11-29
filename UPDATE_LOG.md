@@ -4,6 +4,15 @@
 
 ## 2026-11-29
 
+- **④-A 거시·주택시장 맥락 스냅샷 빌더 (2026-11-29, 이슈 #20, 브랜치 `pickle/20`)**
+  - 배경: 680 Q1·Q2 오차가 개인 조건화 실패가 아니라 **전역 수준 이동**(집값 '오를 것' 35.0 vs 실제 53, '내릴 것' 27.3 vs 14; 이념·관심도·연령·지역 어느 하위집단도 31~40%)이라, 모델에 "지금 주택시장이 어떤 국면인가"라는 **전역 정보**를 주는 것이 대응 처방이다(설계 문서 §4.2 ④-A).
+  - 변경: ① `core/macro_context.py` 신설 — 스냅샷 JSON → 분포추출 프롬프트 블록(순수 함수·네트워크 없음). `build(questions, survey_month)` / `render_block` / `select_snapshot` / `detect_housing_topic` / `summarize_macro_context`. ② `data/macro_series.yaml` — 지표 스펙(ECOS 722Y001·KOSIS 408 DT_30404_C012/C013 후보, 단위·변환·우선순위·항목별 확인 기록). ③ `data/macro_context/2026-10.json`·`2026-11.json` — 월별 확정 스냅샷 2건. ④ `tests/test_macro_context.py` 신규 37건.
+  - 값 원칙: 공식 발표에서 확인한 수치·기준일·출처 URL·확인일만 수록. **확인하지 못한 수도권 아파트 YoY·전국 입주물량 12개월은 값을 만들지 않고 `skipped`(no_value)로 기록**. `period`·`published_month` 둘 다 `as_of` 이하여야 함(2026-10 지수는 11-16 공표라 2026-10 스냅샷에는 2026-09 지수를 쓴다). 항목 2개 미만이면 블록 생략, 3개월 이상 낡으면 생략, 상한 지표 6줄·400자·지시문 금지.
+  - 범위: `core/macro_context.py`·`data/macro_series.yaml`·`data/macro_context/*.json`·테스트·로그만. `core/strategies.py`·`core/services.py`·`app.py` 무수정 — ①-B(#19)와 파일이 겹치지 않게 **전략 배선 2줄은 #19 머지 후 후속**으로 분리(설계 §5 파일 접점 규칙).
+  - 적용 범위: 주거·부동산·경제·자산 키워드 2개 이상 + 토글(기본 ON)일 때만. 정치·복지 설문(→ 테스트로 확인) 무영향. 수집기(`macro_indicators`)·KOSIS/ECOS 키 호출은 이 PR 범위 밖(오프라인 CLI·별도 PR).
+  - 테스트: 신규 37건 전부 통과. 전체 스위트 **657 passed + 1 failed** — 실패는 기존 `test_extract_distribution_close_to_original`(`data/extract_metrics.json` 미포함, 베이스 `origin/main`에서도 동일 실패).
+  - 리뷰 반영·리베이스 (2026-11-29): `origin/main`(`74bef60`, PR #18) 위로 리베이스 — `UPDATE_LOG.md` 충돌은 이 항목과 PR #18 항목을 모두 남겨 해소. 문대리 리뷰(채팅 ID 655) 지적 2건 반영 — ① `+0.66%`는 수도권 아파트가 아니라 **경기 주택종합** 2026-10 월간 변동률(9월 0.63%→10월 0.66%)이고 경기 아파트는 `+0.87%`, 수도권 주택종합은 `+0.57%`라서(`한국부동산원` 보도자료 2026-11-16) `data/macro_series.yaml`·양쪽 스냅샷 `skipped.detail`의 표기를 정정 ② 2026-09 전년동월 지수 `97.86`→`97.88`(KOSIS 기준값, YoY `+3.2%`는 불변)로 `2026-10.json` 출처 문구 정정. 리베이스 후 `tests/test_macro_context.py` 37건·전체 스위트 재실행 확인.
+  - 미검증: 자동 수집기·새 회차 재측정 전이므로 ④-A 효과(방향·크기)는 아직 미측정. ①-B 머지 후 배선 → 680 재측정에서 확인한다.
 - **Gemma 3 12B(404) 모델 목록 삭제 + 키 전환 폴백 오탐 경고 수정 (2026-11-29, 이슈 #14, 브랜치 `pickle/14`)**
   - 배경 ①: 4차 스모크에서 `gemma-3-12b-it`이 **404 NOT_FOUND**(모델 부재/지원 종료)로 확인됐다(429·400 아님, 키 1개에서 1회 실패 후 폴백 → 모델 ID 단위 실패). 목록에 두면 사용자가 고를 때마다 404 폴백이 난다. 문대리 동의(채팅 636): 12B는 삭제, 27B는 실제 응답·429 스모크 통과 후 별도 추가.
   - 배경 ②: 폴백이 **없던** 683·684 4차 실행에서도 "요청 모델 gemini-3.5-flash-lite 대신 gemini-3.5-flash-lite(으)로 생성했습니다"가 표시됐다. `app.py`가 `used_model != current_model()`로 비교하는데, `GeminiProvider.generate()`가 성공 시 `last_used_model`에 `" (키 n/7)"`을 붙여 같은 모델이 다른 문자열이 된다(키 라운드로빈은 매 호출 정상 동작).

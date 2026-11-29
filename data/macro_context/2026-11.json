@@ -1,0 +1,93 @@
+{
+  "as_of": "2026-11",
+  "retrieved_at": "2026-11-29T12:55:00+09:00",
+  "collection": "manual-verified",
+  "note": "현재(2026-11-29) 기준 최신 스냅샷. 2027-01 회차까지 3개월 이내라 그대로 쓰인다. 기준금리는 2026-11-26 3.25% 인상, 주택가격지수는 2026-10분(2026-11-16 공표).",
+  "items": [
+    {
+      "key": "base_rate",
+      "label": "한국은행 기준금리",
+      "short_label": "기준금리",
+      "value": "3.25%",
+      "period": "2026-11",
+      "published_month": "2026-11",
+      "unit": "%",
+      "source": "한국은행 금융통화위원회 통화정책방향(2026-11-26) — 3.00%에서 3.25%로 0.25%p 인상(금통위원 5명 찬성, 2명 동결 소수의견)",
+      "short_source": "한국은행",
+      "source_url": "https://www.bok.or.kr/portal/bbs/P0000559/view.do?menuNo=200690&nttId=11067084",
+      "evidence_url": "https://www.bok.or.kr/portal/bbs/P0000559/view.do?menuNo=200690&nttId=11067084",
+      "verified_at": "2026-11-29",
+      "kind": "observed"
+    },
+    {
+      "key": "house_price_yoy",
+      "label": "전국 주택매매가격지수 전년동월비",
+      "short_label": "전국 주택매매가격 YoY",
+      "value": "+3.2%",
+      "period": "2026-10",
+      "published_month": "2026-11",
+      "unit": "%",
+      "source": "한국부동산원 전국주택가격동향조사(KOSIS 408 DT_30404_C012) — 지수 101.26(2026.6=100), 전년동월 98.16. 2026-10 전월 대비 +0.28%(한국부동산원 2026-11-16 보도자료)와 일치",
+      "short_source": "한국부동산원",
+      "source_url": "https://kosis.kr/statHtml/statHtml.do?orgId=408&tblId=DT_30404_C012",
+      "evidence_url": "https://www.currentq.kr/indicators/house-price-index",
+      "verified_at": "2026-11-29",
+      "kind": "observed"
+    },
+    {
+      "key": "jeonse_yoy",
+      "label": "전국 주택전세가격지수 전년동월비",
+      "short_label": "전국 전세가격 YoY",
+      "value": "+3.8%",
+      "period": "2026-10",
+      "published_month": "2026-11",
+      "unit": "%",
+      "source": "한국부동산원 전국주택가격동향조사(KOSIS 408 DT_30404_C013) — 지수 101.42(2026.6=100), 전년동월 97.69. 2026-10 전월 대비 +0.34%(한국부동산원 2026-11-16 보도자료)와 일치",
+      "short_source": "한국부동산원",
+      "source_url": "https://kosis.kr/statHtml/statHtml.do?orgId=408&tblId=DT_30404_C013",
+      "evidence_url": "https://www.currentq.kr/indicators/jeonse-price-index",
+      "verified_at": "2026-11-29",
+      "kind": "observed"
+    },
+    {
+      "key": "apt_price_yoy_seoul",
+      "label": "서울 아파트 매매가격지수 전년동월비",
+      "short_label": "서울 아파트 매매 YoY",
+      "value": "+10.7%",
+      "period": "2026-10",
+      "published_month": "2026-11",
+      "unit": "%",
+      "source": "한국부동산원 전국주택가격동향조사(KOSIS 408 DT_30404_C012) — 지수 103.64(2026.6=100), 전년동월 93.60",
+      "short_source": "한국부동산원",
+      "source_url": "https://kosis.kr/statHtml/statHtml.do?orgId=408&tblId=DT_30404_C012",
+      "evidence_url": "https://www.currentq.kr/indicators/apt-price-index-seoul",
+      "verified_at": "2026-11-29",
+      "kind": "observed"
+    }
+  ],
+  "manual": [
+    {
+      "key": "loan_regulation",
+      "label": "가계대출·DSR 규제",
+      "short_label": "가계대출·DSR 규제",
+      "value": "규제지역 LTV 40%·은행 DSR 40% 유지, 스트레스 DSR 3단계",
+      "published": "2026-08-14",
+      "source": "금융위원회 「부동산 시장 안정을 위한 금융 종합대책 ②」(2026-08-14) — LTV 규제지역 40%/비규제 70%, DSR 은행 40%·2금융 50%, 주택가격 구간별 주담대 총액한도 6억/4억/2억, 2026년 가계부채 총량 증가율 3% 관리. 스트레스 DSR 3단계는 2026-07-01~12-31 수도권·규제지역 주담대 +3.0%p(은행연합회 2026-06-30 공시)",
+      "short_source": "금융위원회",
+      "source_url": "https://www.korea.kr/news/policyNewsView.do?newsId=148970085",
+      "verified_at": "2026-11-29"
+    }
+  ],
+  "skipped": [
+    {
+      "key": "apt_price_yoy_capital",
+      "reason": "no_value",
+      "detail": "수도권 아파트 매매가격지수의 2026-10 전년동월비를 공식 발표에서 확인하지 못함. 보도자료(한국부동산원 2026-11-16)의 월간 변동률 +0.66%는 경기 주택종합 값이고(9월 0.63%→10월 0.66%, 경기 아파트 +0.87%, 수도권 주택종합 +0.57%), 기간(월간)·모집단이 달라 YoY 자리에 쓰지 않는다."
+    },
+    {
+      "key": "move_in_12m",
+      "reason": "no_value",
+      "detail": "전국 아파트 입주(준공) 실적의 월별 12개월 시계열을 공식 발표에서 확인하지 못함. 공표된 입주예정물량(한국부동산원·부동산114 2026-08-31, 2027년 전국 22만6,953가구)은 미래 예정치라 period ≤ as_of 규칙상 제외."
+    }
+  ]
+}
