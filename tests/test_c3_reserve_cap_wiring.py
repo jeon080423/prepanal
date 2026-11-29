@@ -32,8 +32,12 @@ from core.strategies import (
     _interest_level,
 )
 
-HOLDOUT_Q1 = "어느 쪽도 아니다 / 잘 모르겠다(의견 유보)"
-HOLDOUT_Q2 = "지지하는 정당 없다 / 잘 모르겠다"
+# 상한 대상은 **순수 유보** 보기다. 684/683 Q1·Q2의 복합 라벨
+# ('어느 쪽도 아니다 / 잘 모르겠다(의견 유보)', '지지하는 정당 없다 / 잘 모르겠다')은
+# 실질 비의견 선택지라 상한 대상이 아니다 — 범위 분리 검증은
+# tests/test_c3_reserve_cap_scope.py 참고.
+HOLDOUT_Q1 = "잘 모르겠다(의견 유보)"
+HOLDOUT_Q2 = "잘 모르겠다"
 
 Q1 = {"id": "Q1", "text": "이 정책에 찬성하십니까?", "type": "single",
       "options": ["찬성", "반대", HOLDOUT_Q1]}

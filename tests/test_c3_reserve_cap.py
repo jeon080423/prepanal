@@ -1,9 +1,13 @@
 """C3 유보 상한 후처리 계약 테스트 (피주임).
 
 대상: core/reserve_cap.py
-C2 부작용 보정의 한 축 — 유보·무당 확률이 관심도 수준별 상한을 넘으면
-초과분을 실질 보기에 비례 재배분한다. 질량 보존·순수 함수·no-op 조건을
+C2 부작용 보정의 한 축 — 순수 유보 확률 비중이 관심도 수준별 상한을 넘으면
+초과분을 비유보 보기에 비례 재배분한다. 질량 보존·순수 함수·no-op 조건을
 여기서 고정한다.
+
+계약 변경(이슈 #4): '지지하는 정당 없다', '어느 쪽도 아니다' 같은 실질
+비의견 보기는 더 이상 유보가 아니다(상한 대상 제외). 그 동작과 재분배
+비편향 검증은 tests/test_c3_reserve_cap_scope.py에 있다.
 """
 
 from __future__ import annotations
@@ -18,33 +22,49 @@ from core.reserve_cap import (
     RESERVE_CAP_BY_LEVEL,
     apply_reserve_cap,
     cap_for_level,
+    is_nonopinion_substantive_option,
     is_reserve_option,
     reserve_options,
+    substantive_nonopinion_options,
     summarize_cap_log,
 )
 
-Q1_OPTIONS = [
-    "잘하고 있다",
-    "잘못하고 있다",
-    "어느 쪽도 아니다 / 잘 모르겠다(의견 유보)",
-]
+# 순수 유보 라벨(상한 대상).
+PURE_RESERVE = "잘 모르겠다(의견 유보)"
+# 684/683 Q1·Q2의 복합 라벨 — 실질 비의견 + 유보가 한 보기에 묶여 있다.
+Q1_COMPOSITE = "어느 쪽도 아니다 / 잘 모르겠다(의견 유보)"
+Q2_COMPOSITE = "지지하는 정당 없다 / 잘 모르겠다"
+
+Q1_OPTIONS = ["잘하고 있다", "잘못하고 있다", PURE_RESERVE]
 Q2_OPTIONS = [
     "더불어민주당",
     "국민의힘",
     "조국혁신당",
-    "지지하는 정당 없다 / 잘 모르겠다",
+    Q2_COMPOSITE,
 ]
 
 
 class TestReserveDetection:
-    def test_q1_reserve_option_detected(self):
-        assert is_reserve_option(Q1_OPTIONS[2])
+    def test_pure_reserve_option_detected(self):
+        assert is_reserve_option(PURE_RESERVE)
+        assert is_reserve_option("모름")
+        assert is_reserve_option("무응답")
         assert not is_reserve_option(Q1_OPTIONS[0])
         assert not is_reserve_option(Q1_OPTIONS[1])
 
-    def test_q2_reserve_option_detected(self):
-        found = reserve_options(Q2_OPTIONS)
-        assert found == ["지지하는 정당 없다 / 잘 모르겠다"]
+    def test_q1_composite_is_substantive_nonopinion_not_reserve(self):
+        # '어느 쪽도 아니다'는 중도 실질 선택지 — 눌러서 양극으로 밀지 않는다.
+        assert not is_reserve_option(Q1_COMPOSITE)
+        assert is_nonopinion_substantive_option(Q1_COMPOSITE)
+
+    def test_q2_composite_is_substantive_nonopinion_not_reserve(self):
+        # '지지하는 정당 없다'(무당층)는 정당 지지도의 실제 응답 범주다.
+        assert not is_reserve_option(Q2_COMPOSITE)
+        assert is_nonopinion_substantive_option(Q2_COMPOSITE)
+
+    def test_q2_reserve_options_exclude_nonopinion(self):
+        assert reserve_options(Q2_OPTIONS) == []
+        assert substantive_nonopinion_options(Q2_OPTIONS) == [Q2_COMPOSITE]
 
     def test_order_preserved(self):
         opts = ["모름", "가", "나", "잘 모르겠다"]
@@ -81,7 +101,7 @@ class TestApplyCap:
         probs = {
             "잘하고 있다": 0.30,
             "잘못하고 있다": 0.45,
-            "어느 쪽도 아니다 / 잘 모르겠다(의견 유보)": 0.25,
+            PURE_RESERVE: 0.25,
         }
         before_total = sum(probs.values())
         out, info = apply_reserve_cap(probs, Q1_OPTIONS, 0.20)
@@ -151,13 +171,16 @@ class TestApplyCap:
         assert out["모름"] + out["무응답"] == pytest.approx(0.15)
         assert sum(out.values()) == pytest.approx(1.0)
 
-    def test_unnormalized_input_is_handled_by_ratio(self):
-        # 정규화 전 분포(합 != 1)도 비율로 판정·재배분한다.
+    def test_unnormalized_input_capped_by_share(self):
+        # 정규화 전 분포(합 != 1)도 **비중**으로 판정·재배분한다.
+        # (합이 1이 아닐 때 질량 절대값 상한은 응답자마다 강도가 달라진다.)
         probs = {"가": 3.0, "나": 1.0, "모름": 2.0}  # 유보 비중 1/3
         out, info = apply_reserve_cap(probs, ["가", "나", "모름"], 0.20)
         assert info["capped"] is True
         assert sum(out.values()) == pytest.approx(6.0)
-        assert out["모름"] == pytest.approx(0.20)
+        assert info["total"] == pytest.approx(6.0)
+        assert out["모름"] == pytest.approx(1.2)          # 0.20 * 6.0
+        assert out["모름"] / sum(out.values()) == pytest.approx(0.20)
 
     def test_all_zero_input(self):
         probs = {"가": 0.0, "모름": 0.0}
