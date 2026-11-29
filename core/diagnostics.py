@@ -645,3 +645,134 @@ def findings_to_dataframe(findings: list[dict]) -> pd.DataFrame:
             columns=["파일럿 진단 리포트"],
         )
     return pd.DataFrame(findings, columns=["문항", "문제", "근거", "해결책", "심각도"])
+
+
+# ---------------------------------------------------------------------------
+# 폴백 사유 표시 (4차 릴리스 ③) — 표시 전용 순수 함수
+#
+# providers.py가 남기는 LAST_CALL_INFO["fallback_reason"]을 사람이 읽는 문장으로
+# 바꾼다. 판정(429/400/404 구분)은 providers.fallback_kind가 이미 끝냈고, 여기서는
+# 그 값을 문구로만 옮긴다 — Streamlit을 import하지 않으므로 단위 테스트에서 그대로
+# 쓸 수 있고, app.py는 이 함수를 호출하기만 한다.
+# ---------------------------------------------------------------------------
+_FALLBACK_KIND_TEXT = {
+    "quota": "의 할당량이 소진되어(429)",
+    "capability": "이(가) 이 요청 형식을 지원하지 않아서(400)",
+    "bad_request": "의 요청 형식이 맞지 않아서(400)",
+    "model_not_found": "이(가) 없거나 지원이 종료되어(404)",
+    "overload": "이(가) 과부하 상태여서(503)",
+    "auth": "의 인증·권한에 문제가 있어서",
+    "timeout": "의 응답 시간이 초과되어",
+    "empty": "이(가) 빈 응답을 보내서",
+    "truncated": "의 응답이 출력 토큰 한도로 잘려서",
+    "cli": "의 로컬 CLI 호출이 실패해서",
+    "other": "에서 오류가 나서",
+}
+
+
+def _model_label(value) -> str:
+    """모델 표기에서 ' (키 2/7)' 접미사를 떼어낸다 (문구 중복 방지)."""
+    text = str(value or "").strip()
+    if text.endswith(")") and " (키 " in text:
+        text = text.split(" (키 ", 1)[0]
+    return text
+
+
+def format_fallback_warning(requested_model, used_model, reason=None,
+                            attempts=None, key_count=None,
+                            keys_tried=None) -> str:
+    """폴백 사유 → 화면 경고 한 줄 (4차 ③).
+
+    Args:
+        requested_model: 사용자가 요청한 모델
+        used_model:      실제 생성에 쓰인 모델 (' (키 i/n)' 접미사 허용)
+        reason:          providers의 LAST_CALL_INFO["fallback_reason"] 또는
+                         services가 넘기는 같은 dict. None/빈 dict면 구버전
+                         프로젝트·CLI 경로이므로 기존 문구를 그대로 쓴다.
+        attempts, key_count, keys_tried: 있으면 시도 횟수·키 정보를 덧붙인다.
+
+    Returns:
+        "⚠️ gemma-3-12b-it이(가) 이 요청 형식을 지원하지 않아(400) …(으)로
+         자동 전환되었습니다. (시도 3회 · 키 2개)" 형태의 한 줄.
+
+    문구는 사유별로 다르다 — 같은 400이라도 '역량(capability)'과 '형식 오류
+    (bad_request)'를 구분해야 "Gemma가 200으로 응답하는지"를 화면만으로
+    판정할 수 있다(이 축의 목적).
+    """
+    requested = _model_label(requested_model)
+    used = _model_label(used_model)
+    if not isinstance(reason, dict) or not reason:
+        # 구버전/CLI: 기존 문구 유지 (하위 호환).
+        if used and requested and used != requested:
+            return (f"⚠️ {requested}의 할당량이 소진되어 "
+                    f"{used}(으)로 자동 전환되었습니다.")
+        return f"⚠️ 요청 모델 {requested} 대신 {used or '다른 모델'}(으)로 생성했습니다."
+
+    kind = str(reason.get("kind") or "other")
+    status = reason.get("status")
+    code = reason.get("code")
+    failed = _model_label(reason.get("failed_model")) or requested
+    phrase = _FALLBACK_KIND_TEXT.get(kind, _FALLBACK_KIND_TEXT["other"])
+    target = used or "다른 모델"
+
+    if failed and failed == target:
+        # 같은 모델의 다른 키로 넘어간 경우 (모델 폴백 아님).
+        text = (f"⚠️ {failed}{phrase}, 같은 모델의 다른 키로 "
+                f"자동 전환되었습니다.")
+    else:
+        text = f"⚠️ {failed}{phrase} {target}(으)로 자동 전환되었습니다."
+
+    detail = _token_detail(status, code, attempts, key_count, keys_tried)
+    if detail:
+        text += f" ({detail})"
+    return text
+
+
+def _token_detail(status, code, attempts, key_count, keys_tried) -> str:
+    """'시도 3회 · 키 2개' 같은 부가 정보 한 토막 (없으면 빈 문자열)."""
+    parts = []
+    try:
+        n_att = len(attempts) if attempts is not None else None
+    except TypeError:
+        n_att = None
+    if n_att:
+        parts.append(f"시도 {n_att}회")
+    if status is not None or code:
+        tag = f"{status} {code}".strip()
+        if tag:
+            parts.append(tag)
+    if key_count:
+        parts.append(f"키 {key_count}개" + (f" 중 {keys_tried}개 시도" if keys_tried else ""))
+    return " · ".join(parts)
+
+
+def format_execution_summary(execution: dict | None) -> str:
+    """5단계 '실행' 메타 한 줄 (4차 ③).
+
+    예: "요청 gemma-3-12b-it 실패(429 RESOURCE_EXHAUSTED) →
+        gemini-3.5-flash-lite 폴백 · 시도 3회/키 1개".
+
+    사유가 없는 구버전 기록은 기존 문구("폴백 키 사용 (시작 키 인덱스 N)")를
+    유지한다 — 필드가 없다고 빈 줄을 남기지 않는다.
+    """
+    execution = execution or {}
+    reason = execution.get("fallback_reason")
+    if not isinstance(reason, dict) or not reason:
+        return ("폴백 키 사용 "
+                f"(시작 키 인덱스 {execution.get('key_start_index')})")
+    requested = _model_label(reason.get("requested_model"))
+    failed = _model_label(reason.get("failed_model")) or requested
+    used = _model_label(execution.get("used_model"))
+    status = reason.get("status")
+    code = reason.get("code")
+    tag = f"{status} {code}".strip() if (status is not None or code) else "사유 미상"
+    n_att = len(execution.get("attempts") or [])
+    key_count = execution.get("key_count") or 0
+    n_keys = len({a.get("key_index") for a in (execution.get("attempts") or [])
+                  if isinstance(a, dict) and a.get("key_index") is not None})
+    head = f"요청 {requested or failed} 실패({tag})"
+    body = f" → {used} 폴백" if used and used != failed else " → 같은 모델 다른 키"
+    tail = f" · 시도 {n_att}회"
+    if key_count:
+        tail += f"/키 {key_count}개" + (f" 중 {n_keys}개 시도" if n_keys else "")
+    return head + body + tail

@@ -8,6 +8,7 @@ app.py(UI)는 이 서비스들만 호출한다. 비즈니스 로직은 전부 �
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
@@ -24,6 +25,9 @@ from config import (DEFAULT_BATCH_SIZE, METHODOLOGY_NOTE,
                     STRATEGY_ORDER)
 from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, IDEOLOGY_SOURCE,
                           INTEREST_LEVELS, JOINT_SOURCE)
+# 진단·표시 헬퍼 (PR 4차 ③의 format_execution_summary). 알파벳 순서를 지켜
+# 다른 PR의 같은 구역 import 삽입과 충돌하지 않게 한다.
+from .diagnostics import format_execution_summary
 from .persona import (attach_political_axes, load_nemotron_extract,
                       sample_nemotron_personas, sample_persona,
                       sample_political_axes_pair, sample_political_interest)
@@ -703,27 +707,54 @@ def _merge_estimates(sums: dict[str, dict[str, float]],
 
 
 def _read_execution_info() -> dict:
-    """providers.get_last_call_info() 방어적 읽기 (워커 D).
+    """providers.get_last_call_info() 방어적 읽기 (워커 D · 4차 릴리스 ③).
 
     함수가 아직 없으면(ImportError/AttributeError/예외) 기본값
     {"fallback_used": False, "key_start_index": None}을 반환한다 —
     여기서 False는 '폴백 미사용 확인'이 아니라 '보고 없음'과 같은
     뜻이다 (NOTES.md 참조).
+
+    4차 ③: 폴백 사유(fallback_reason)·시도 내역(attempts)·키 정보를
+    화이트리스트에 추가했다. 알려진 키만 골라 deepcopy해 넘기므로
+    provider 전역 상태와 섞이지 않고, 구버전 호출부도 같은 키 shape을
+    받는다(없는 키는 기본값).
     """
+    empty = {"fallback_used": False, "key_start_index": None,
+             "fallback_reason": None, "attempts": [],
+             "key_count": 0, "keys_tried": 0, "used_model": ""}
     try:
         from . import providers as _providers
         info = _providers.get_last_call_info()
     except Exception:
-        return {"fallback_used": False, "key_start_index": None}
+        return dict(empty)
     if not isinstance(info, dict):
-        return {"fallback_used": False, "key_start_index": None}
+        return dict(empty)
     try:
         ksi = info.get("start_key_index")
         ksi = int(ksi) if ksi is not None else None
     except (TypeError, ValueError):
         ksi = None
-    return {"fallback_used": bool(info.get("fallback_used", False)),
-            "key_start_index": ksi}
+    reason = info.get("fallback_reason")
+    attempts = info.get("attempts")
+    return {
+        "fallback_used": bool(info.get("fallback_used", False)),
+        "key_start_index": ksi,
+        "fallback_reason": (copy.deepcopy(reason)
+                            if isinstance(reason, dict) else None),
+        "attempts": (copy.deepcopy(attempts)
+                     if isinstance(attempts, list) else []),
+        "key_count": _safe_int(info.get("key_count")),
+        "keys_tried": _safe_int(info.get("keys_tried")),
+        "used_model": str(info.get("used_model") or ""),
+    }
+
+
+def _safe_int(value) -> int:
+    """int 변환 실패를 0으로 돌린다 (실행 로그용 방어)."""
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def _format_cell_guard(guard: dict | None) -> str:
@@ -1197,11 +1228,13 @@ class GenerationService:
                 + (f" ({_unm_txt})" if _unm_txt else "")
                 + f"; 재시도 총 {sum(retry_counts)}회 / {len(retry_counts)}배치"
             )
-        if (self.last_execution or {}).get("fallback_used"):
-            self.last_gen_meta["실행"] = (
-                "폴백 키 사용 "
-                f"(시작 키 인덱스 {self.last_execution.get('key_start_index')})"
-            )
+        _exec = self.last_execution or {}
+        if _exec.get("fallback_used") or _exec.get("fallback_reason"):
+            # 4차 ③: 사유(429/400/404)·시도 횟수·키 수까지 한 줄로 남긴다.
+            # 사유가 없으면(구버전 기록·CLI) 기존 문구를 유지한다.
+            # fallback_used는 '다음 키로 넘어감'≠지만, 모델만 바뀌는 폴백은
+            # fallback_reason으로만 드러나므로 둘 다 트리거로 본다.
+            self.last_gen_meta["실행"] = format_execution_summary(_exec)
         if resume_from:
             # 이어서 진행 표시를 메타에도 남긴다 (화면·엑셀 메타에 그대로 뜬다).
             self.last_gen_meta = dict(self.last_gen_meta or {})

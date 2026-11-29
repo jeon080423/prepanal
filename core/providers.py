@@ -23,9 +23,13 @@
 from __future__ import annotations
 
 
+import copy
+
 import json
 
 import os
+
+import re
 
 import socket
 
@@ -43,6 +47,198 @@ from config import PROVIDER_SPECS
 class UnknownProviderError(ValueError):
 
     """등록되지 않은 provider를 요청했을 때 발생."""
+
+
+class ProviderCallError(RuntimeError):
+
+    """provider 호출 1회의 실패를 구조화해 담는 오류 (4차 릴리스 ③).
+
+    기존 코드는 실패 본문을 문자열 하나로 뭉쳐 던져, generate()가
+    "429(할당량) vs 400(역량)"을 구분할 수 없었다. 이 예외는 그 정보를
+    필드로 남긴다. RuntimeError를 상속하므로 기존 except RuntimeError
+    호출부는 그대로 동작한다.
+
+    status: HTTP 상태 코드 (타임아웃·빈 응답처럼 HTTP가 아니면 None)
+    code:   제공자 오류 코드 (RESOURCE_EXHAUSTED / INVALID_ARGUMENT / …
+            HTTP 코드가 아니면 TIMEOUT / EMPTY / MAX_TOKENS)
+    short:  오류 본문 앞 200자. API 키·요청 URL 같은 비밀값은 담지 않는다.
+    """
+
+    def __init__(self, message: str, status: int | None = None,
+                 code: str | None = None, short: str = "") -> None:
+
+        super().__init__(message)
+
+        self.status = status
+
+        self.code = code
+
+        self.short = _short_text(short)[:SHORT_TEXT_LIMIT]
+
+
+# 오류 본문 보관 길이 (화면·로그용). 본문 전체는 남기지 않는다.
+SHORT_TEXT_LIMIT = 200
+
+
+# HTTP 상태 → Google 오류 코드 (본문에 error.status가 없을 때의 매핑).
+_GOOGLE_STATUS_BY_HTTP = {
+
+    400: "INVALID_ARGUMENT",
+
+    401: "UNAUTHENTICATED",
+
+    403: "PERMISSION_DENIED",
+
+    404: "NOT_FOUND",
+
+    409: "ABORTED",
+
+    429: "RESOURCE_EXHAUSTED",
+
+    500: "INTERNAL",
+
+    502: "UNAVAILABLE",
+
+    503: "UNAVAILABLE",
+
+    504: "DEADLINE_EXCEEDED",
+
+}
+
+
+# 모델 역량 400 (요청 형식 미지원) 마커. 같은 400이라도 할당량·형식 오류와
+# 구분해야 폴백 사유가 맞게 표시된다 (Gemma 계열에서 실제 발생).
+_CAPABILITY_400_MARKERS = (
+
+    "developer instruction is not enabled",
+
+    "thinking budget is not supported",
+
+    "thinking is not supported",
+
+    "not supported for this model",
+
+    "not supported by this model",
+
+)
+
+
+_HTTP_STATUS_RE = re.compile(r"HTTP (\d{3})")
+
+
+def _short_text(text) -> str:
+
+    """오류 본문을 한 줄로 접어 앞 200자만 남긴다 (비밀값 없음).
+
+    본문에는 키가 들어가지 않지만(키는 헤더로만 나간다), 여러 줄 JSON을
+    그대로 표시하면 화면이 깨지므로 공백을 접는다.
+
+    """
+
+    collapsed = " ".join(str(text or "").split())
+
+    return collapsed[:SHORT_TEXT_LIMIT]
+
+
+
+def _status_from_message(message: str) -> int | None:
+
+    """본문에 'HTTP 429' 형태로 남은 상태 코드를 읽는다 (구형 오류 호환)."""
+
+    m = _HTTP_STATUS_RE.search(str(message or ""))
+
+    return int(m.group(1)) if m else None
+
+
+
+def _google_error_status(body: str, status: int | None = None) -> str | None:
+
+    """Google 오류 본문의 error.status (없으면 HTTP 코드로 매핑)."""
+
+    try:
+
+        data = json.loads(body)
+
+        err = data.get("error") if isinstance(data, dict) else None
+
+        st = (err or {}).get("status")
+
+        if isinstance(st, str) and st.strip():
+
+            return st.strip()
+
+    except (ValueError, TypeError, AttributeError):
+
+        pass
+
+    try:
+
+        return _GOOGLE_STATUS_BY_HTTP.get(int(status)) if status is not None else None
+
+    except (TypeError, ValueError):
+
+        return None
+
+
+
+def fallback_kind(status: int | None, code: str | None,
+
+                  short: str = "") -> str:
+
+    """폴백 사유 분류 — 화면 문구는 이 값을 쓴다 (diagnostics.format_fallback_warning).
+
+    kind: quota / capability / bad_request / model_not_found / overload /
+          auth / timeout / empty / truncated / cli / other
+
+    """
+
+    code_u = str(code or "").upper()
+
+    text = str(short or "").lower()
+
+    if code_u == "TIMEOUT":
+
+        return "timeout"
+
+    if code_u == "EMPTY":
+
+        return "empty"
+
+    if code_u == "MAX_TOKENS":
+
+        return "truncated"
+
+    if code_u == "CLI":
+
+        return "cli"
+
+    if status == 429 or code_u == "RESOURCE_EXHAUSTED":
+
+        return "quota"
+
+    if status == 404 or code_u == "NOT_FOUND":
+
+        return "model_not_found"
+
+    if (status in (500, 502, 503, 504) or code_u == "UNAVAILABLE"
+
+            or code_u == "INTERNAL"):
+
+        return "overload"
+
+    if status in (401, 403) or code_u in ("UNAUTHENTICATED", "PERMISSION_DENIED"):
+
+        return "auth"
+
+    if status == 400 or code_u == "INVALID_ARGUMENT":
+
+        if any(m in text for m in _CAPABILITY_400_MARKERS):
+
+            return "capability"
+
+        return "bad_request"
+
+    return "other"
 
 
 # 재시도 가능한(다음 키·모델·provider로 폴백을 타는) 오류 판별 마커.
@@ -287,6 +483,95 @@ class AIProvider(ABC):
 
         return seen
 
+    def _reset_call_observation(self) -> None:
+
+        """실행 로그용 관찰 상태 초기화 — generate() 시작 시마다 부른다.
+
+        이전 호출의 값이 남아 폴백 사유를 잘못 보고하지 않게 한다.
+
+        """
+
+        self._last_fallback_used = False
+
+        self._last_start_key_index = -1
+
+        self._last_attempts: list[dict] = []
+
+        self._last_fallback_reason: dict | None = None
+
+        self._last_key_count = 0
+
+        self._last_keys_tried = 0
+
+        self._last_requested_model = ""
+
+    def _record_attempt(self, model: str, key_index: int | None,
+                        err: Exception) -> dict:
+
+        """실패 1회를 _last_attempts에 남기고, 요청 모델의 첫 실패를
+
+        fallback_reason으로 승격한다 (4차 ③).
+
+        attempts는 "어떤 모델·키가 어떤 status/code로 실패했는지"의 목록이고,
+
+        fallback_reason은 "요청한 모델이 왜 폴백되었는지"의 대표 사유다.
+
+        """
+
+        message = str(err)
+
+        status = getattr(err, "status", None)
+
+        code = getattr(err, "code", None)
+
+        short = getattr(err, "short", "") or _short_text(message)
+
+        if status is None:
+
+            status = _status_from_message(message)
+
+        attempt = {
+
+            "model": model,
+
+            "key_index": key_index,
+
+            "status": status,
+
+            "code": code,
+
+            "short": _short_text(short),
+
+            "retryable": _is_retryable_error(message.lower()),
+
+        }
+
+        self._last_attempts.append(attempt)
+
+        requested = getattr(self, "_last_requested_model", "")
+
+        if self._last_fallback_reason is None and model == requested:
+
+            self._last_fallback_reason = {
+
+                "requested_model": requested,
+
+                "failed_model": model,
+
+                "status": status,
+
+                "code": code,
+
+                "short": _short_text(short),
+
+                "kind": fallback_kind(status, code, short),
+
+                "retryable": attempt["retryable"],
+
+            }
+
+        return attempt
+
     def generate(self, prompt: str, model: str | None = None,
                  timeout: int = 180, temperature: float = 0.7) -> str:
 
@@ -304,18 +589,30 @@ class AIProvider(ABC):
 
         model = model or self.default_model
 
-        # 실행 로그용 관찰 상태 초기화: 호출 시작 시마다 False로 되돌린다.
+        # 실행 로그용 관찰 상태 초기화: 호출 시작 시마다 되돌린다.
         # CLI 경로로 바로 반환되는 경우에도 폴백 없음(False)이 보고되며,
         # 시작 인덱스도 -1로 되돌려 이전 호출의 값이 남지 않게 한다.
-        self._last_fallback_used = False
+        # (4차 ③: attempts·fallback_reason·key_count도 함께 초기화)
+        self._reset_call_observation()
 
-        self._last_start_key_index = -1
+        self._last_requested_model = model
 
         if self.cli_path and os.path.exists(self.cli_path):
 
             self.last_used_model = model
 
-            return self._call_cli(prompt, model, timeout)
+            try:
+
+                return self._call_cli(prompt, model, timeout)
+
+            except RuntimeError as e:
+
+                # CLI 경로는 HTTP status가 없다 — code='CLI'로만 남긴다.
+
+                self._record_attempt(model, None, ProviderCallError(
+                    str(e), status=None, code="CLI", short=_short_text(e)))
+
+                raise
 
         api_keys = self._effective_keys()
 
@@ -342,6 +639,8 @@ class AIProvider(ABC):
 
         self._last_start_key_index = start_key
 
+        self._last_key_count = n_keys
+
         self._key_cursor += 1
 
         ordered_keys = [(start_key + i) % n_keys for i in range(n_keys)]
@@ -356,6 +655,8 @@ class AIProvider(ABC):
                 self._last_fallback_used = True
 
             api_key = api_keys[key_idx]
+
+            self._last_keys_tried += 1
 
             for cand in candidates:
 
@@ -375,6 +676,11 @@ class AIProvider(ABC):
                 except RuntimeError as e:
 
                     err = str(e).lower()
+
+                    # 실패 1회를 모델·키·status와 함께 남긴다 (4차 ③).
+                    # 재시도 불가 오류도 남긴 뒤 그대로 전파한다.
+
+                    self._record_attempt(cand, key_idx, e)
 
                     # 429(할당량 초과)/503(과부하)/404(모델 미지원)/타임아웃/
                     # 잘린·빈 응답이면 다음 키·모델로 전환
@@ -513,13 +819,21 @@ class GeminiProvider(AIProvider):
 
         except urllib.error.HTTPError as e:
 
-            raise RuntimeError(
-
-                f"Gemini API 오류 (HTTP {e.code}): {e.read().decode('utf-8')[:300]}")
+            # 4차 ③: 본문·status·code를 잃지 않게 구조화 예외로 울린다.
+            # 메시지 문자열은 기존과 같게 유지해(HTTP 429/503/404…) 마커
+            # 기반 폴백 판별(_is_retryable_error)의 동작을 바꾸지 않는다.
+            body = e.read().decode("utf-8", errors="replace")
+            raise ProviderCallError(
+                f"Gemini API 오류 (HTTP {e.code}): {body[:300]}",
+                status=int(e.code),
+                code=_google_error_status(body, e.code),
+                short=_short_text(body)) from None
 
         except (TimeoutError, socket.timeout, urllib.error.URLError) as e:
 
-            raise RuntimeError(f"The read operation timed out: {e}")
+            raise ProviderCallError(f"The read operation timed out: {e}",
+                                    status=None, code="TIMEOUT",
+                                    short=_short_text(e)) from None
 
         # 응답 검증: finishReason·usageMetadata·본문 텍스트를 검사한다.
         # MAX_TOKENS로 잘렸거나 본문이 비어 있으면, 잘린 JSON을 그대로
@@ -532,9 +846,11 @@ class GeminiProvider(AIProvider):
 
             if not candidates:
 
-                raise RuntimeError(
+                raise ProviderCallError(
                     "Gemini empty response: candidates가 비어 있습니다. "
-                    f"(empty response, 응답: {json.dumps(data, ensure_ascii=False)[:300]})")
+                    f"(empty response, 응답: {json.dumps(data, ensure_ascii=False)[:300]})",
+                    status=None, code="EMPTY",
+                    short=_short_text(json.dumps(data, ensure_ascii=False)))
 
             cand = candidates[0]
 
@@ -544,20 +860,22 @@ class GeminiProvider(AIProvider):
 
             if finish_reason == "MAX_TOKENS":
 
-                raise RuntimeError(
+                raise ProviderCallError(
                     "Gemini output truncated: finishReason=MAX_TOKENS — "
                     "출력 토큰 한도에 걸려 응답이 잘렸습니다. "
-                    f"(max_tokens, usageMetadata={json.dumps(usage, ensure_ascii=False)[:200]})")
+                    f"(max_tokens, usageMetadata={json.dumps(usage, ensure_ascii=False)[:200]})",
+                    status=None, code="MAX_TOKENS", short="finishReason=MAX_TOKENS")
 
             cand_tokens = usage.get("candidatesTokenCount")
 
             if (cand_tokens is not None
                     and cand_tokens >= self.GEMINI_MAX_OUTPUT_TOKENS):
 
-                raise RuntimeError(
+                raise ProviderCallError(
                     "Gemini output truncated: candidatesTokenCount가 "
                     "maxOutputTokens에 도달했습니다. "
-                    f"(max_tokens, usageMetadata={json.dumps(usage, ensure_ascii=False)[:200]})")
+                    f"(max_tokens, usageMetadata={json.dumps(usage, ensure_ascii=False)[:200]})",
+                    status=None, code="MAX_TOKENS", short="candidatesTokenCount=max")
 
             parts = (cand.get("content") or {}).get("parts") or []
 
@@ -569,10 +887,11 @@ class GeminiProvider(AIProvider):
 
             if not text.strip():
 
-                raise RuntimeError(
+                raise ProviderCallError(
                     "Gemini empty response: 텍스트 part가 비어 있습니다. "
                     f"(empty response, finishReason={finish_reason}, "
-                    f"usageMetadata={json.dumps(usage, ensure_ascii=False)[:200]})")
+                    f"usageMetadata={json.dumps(usage, ensure_ascii=False)[:200]})",
+                    status=None, code="EMPTY", short=f"finishReason={finish_reason}")
 
             return text
 
@@ -857,14 +1176,38 @@ _build_default_registry()
 
 # -- 마지막 호출 실행 정보 (워커 C가 services.py에서 읽어 result["execution"]에 남김) --
 
-LAST_CALL_INFO: dict = {"start_key_index": None, "fallback_used": False}
+LAST_CALL_INFO: dict = {
+
+    "start_key_index": None,
+
+    "fallback_used": False,
+
+    # 4차 ③: 폴백 사유·시도 내역 (services._read_execution_info가 읽는다)
+
+    "attempts": [],
+
+    "fallback_reason": None,
+
+    "key_count": 0,
+
+    "keys_tried": 0,
+
+    "used_model": "",
+
+}
 
 
 def get_last_call_info() -> dict:
 
-    """마지막 generate() 호출의 실행 정보를 복사본으로 반환한다."""
+    """마지막 generate() 호출의 실행 정보를 복사본으로 반환한다.
 
-    return dict(LAST_CALL_INFO)
+    깊은 복사(deepcopy)다 — attempts·fallback_reason이 리스트·딕셔너리라
+
+    얕은 복사면 호출부가 값을 바꿀 때 전역 상태가 같이 변한다.
+
+    """
+
+    return copy.deepcopy(LAST_CALL_INFO)
 
 
 def _update_last_call_info(provider) -> None:
@@ -890,6 +1233,53 @@ def _update_last_call_info(provider) -> None:
     LAST_CALL_INFO["fallback_used"] = bool(
 
         getattr(provider, "_last_fallback_used", False))
+
+    attempts = getattr(provider, "_last_attempts", None)
+
+    LAST_CALL_INFO["attempts"] = (
+
+        copy.deepcopy(list(attempts)) if isinstance(attempts, list) else [])
+
+    reason = getattr(provider, "_last_fallback_reason", None)
+
+    LAST_CALL_INFO["fallback_reason"] = (
+
+        copy.deepcopy(reason) if isinstance(reason, dict) else None)
+
+    LAST_CALL_INFO["key_count"] = int(
+
+        getattr(provider, "_last_key_count", 0) or 0)
+
+    LAST_CALL_INFO["keys_tried"] = int(
+
+        getattr(provider, "_last_keys_tried", 0) or 0)
+
+    LAST_CALL_INFO["used_model"] = str(
+
+        getattr(provider, "last_used_model", "") or "")
+
+
+def _keep_requested_provider_reason(prior_reason, prior_attempts) -> None:
+
+    """다른 provider가 성공해도 **요청 provider가 왜 폴백했는지**를 남긴다.
+
+    provider 간 폴백에서는 성공한 쪽의 실행 정보로 덮어쓰기 때문에,
+
+    요청 provider의 사유가 사라진다. 성공한 호출부에서 사유가 비어 있으면
+
+    요청 provider의 사유·시도를 앞에 붙여 보존한다.
+
+    """
+
+    if not isinstance(prior_reason, dict) or LAST_CALL_INFO.get("fallback_reason"):
+
+        return
+
+    LAST_CALL_INFO["fallback_reason"] = prior_reason
+
+    merged = list(prior_attempts or []) + list(LAST_CALL_INFO.get("attempts") or [])
+
+    LAST_CALL_INFO["attempts"] = copy.deepcopy(merged)
 
 
 # -- 하위 호환 진입점 (호출부는 레지스트리로 위임, 이름 분기 없음) -------------
@@ -933,6 +1323,16 @@ def generate(provider_id: str, prompt: str, model: str | None = None,
 
         # 다른 provider로 폴백
 
+        # 실패한 provider의 관찰값을 먼저 LAST_CALL_INFO에 남긴다 — 그래야
+
+        # 성공한 provider 정보로 덮어써도 사유를 보존할 수 있다.
+
+        _update_last_call_info(provider)
+
+        prior_reason = copy.deepcopy(LAST_CALL_INFO.get("fallback_reason"))
+
+        prior_attempts = copy.deepcopy(LAST_CALL_INFO.get("attempts") or [])
+
         for other_id in PROVIDER_REGISTRY:
 
             if other_id == provider_id:
@@ -957,6 +1357,8 @@ def generate(provider_id: str, prompt: str, model: str | None = None,
                 # 실제로 생성에 성공한 provider의 실행 정보를 남긴다.
 
                 _update_last_call_info(other)
+
+                _keep_requested_provider_reason(prior_reason, prior_attempts)
 
                 return result
 
