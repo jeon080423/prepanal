@@ -188,6 +188,8 @@ from core import (QUESTION_TYPE_REGISTRY, PROVIDER_REGISTRY, ExportService, Gene
                   ProjectStore, PROJECT_STATE_KEYS, SheetsProjectStore,
                   HybridProjectStore,
                   load_nemotron_extract, nemotron_default_quotas)
+from core.diagnostics import format_fallback_warning
+from core.party_balance import format_party_balance
 
 STEPS = ["설문 설계", "응답자 구성", "실측 응답 학습(선택)", "가상 응답 생성", "결과·진단"]
 
@@ -3110,11 +3112,9 @@ def step4():
                     st.info(_resume_msg)
                 progress.progress(1.0, text="완료")
                 st.success(f"{len(df)}건 생성 완료")
+                _reason = (gen_service.last_execution or {}).get("fallback_reason") or {}
                 if auto_switched:
-                    st.warning(
-                        f"⚠️ {current_model()}의 할당량이 소진되어 "
-                        f"{used_model}(으)로 자동 전환되었습니다."
-                    )
+                    st.warning(format_fallback_warning(current_model(), used_model, _reason))
                 # 생성 완료 후 프로젝트 자동 저장
                 _save_current_project()
             except Exception as e:
@@ -3306,6 +3306,16 @@ def step5():
                 "유보 확률 상한이 걸린 평가 건수와 이동한 질량 합계"
                 "(계측만 — 생성 결과는 바꾸지 않는다)."
             )
+        except (TypeError, ValueError):
+            pass
+
+    # 4차 ①-A 군소 상한 표시: services.py가 gen_estimation에 저장한
+    # "군소 상한" 요약을 표시한다. 값이 없으면 (정당 문항 없는 생성)
+    # 표시하지 않는다.
+    _pb = (store.get("gen_estimation") or {}).get("군소 상한")
+    if _pb:
+        try:
+            st.metric("정당 분포 보정", format_party_balance(_pb))
         except (TypeError, ValueError):
             pass
 
