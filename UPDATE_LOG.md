@@ -4,6 +4,14 @@
 
 ## 2026-11-29
 
+- **Gemma 3 12B(404) 모델 목록 삭제 + 키 전환 폴백 오탐 경고 수정 (2026-11-29, 이슈 #14, 브랜치 `pickle/14`)**
+  - 배경 ①: 4차 스모크에서 `gemma-3-12b-it`이 **404 NOT_FOUND**(모델 부재/지원 종료)로 확인됐다(429·400 아님, 키 1개에서 1회 실패 후 폴백 → 모델 ID 단위 실패). 목록에 두면 사용자가 고를 때마다 404 폴백이 난다. 문대리 동의(채팅 636): 12B는 삭제, 27B는 실제 응답·429 스모크 통과 후 별도 추가.
+  - 배경 ②: 폴백이 **없던** 683·684 4차 실행에서도 "요청 모델 gemini-3.5-flash-lite 대신 gemini-3.5-flash-lite(으)로 생성했습니다"가 표시됐다. `app.py`가 `used_model != current_model()`로 비교하는데, `GeminiProvider.generate()`가 성공 시 `last_used_model`에 `" (키 n/7)"`을 붙여 같은 모델이 다른 문자열이 된다(키 라운드로빈은 매 호출 정상 동작).
+  - 변경: ① `config.py` gemini 모델 목록에서 `gemma-3-12b-it` 항목 삭제. 기본(`gemini-3.5-flash-lite`)·폴백(`gemini-3.8-flash`)·순서 불변. ② `core/diagnostics.py`에 순수 함수 `normalize_model_id()`( `(키 n/m)`·`[자동 전환]` 접미사만 제거) + `model_switched()`(대소문자 무시, 둘 중 하나가 비면 False) 추가. ③ `app.py` 경고 게이트를 `model_switched(current_model(), used_model)`로 교체 — 같은 모델·다른 키는 경고 없음, 실제 모델/provider 전환은 기존 ③ 사유별 문구 그대로. `gen_meta["모델"]`의 ` (키 n/7)` 표기는 유지.
+  - 유지: `core/providers.py`의 Gemma 호출 본문 분기(`_is_gemma`·`_build_body`·역량 400 마커)는 27B 검증 때 재사용하므로 그대로 둔다. 모델 목록에 없어도 요청 문자열은 후보 1순위로 살아남아 수동 입력 스모크가 가능하다(테스트로 고정).
+  - 테스트: 신규 `tests/test_model_switch_detection.py` 26건(접미사 변형·멱등·같은 모델/다른 모델/provider 폴백·빈 값·목록 전 모델 정합·실제 provider 키 라운드로빈 접미사 end-to-end). `tests/test_providers_gemma.py`의 config/레지스트리 테스트를 "목록에 없음" 기준으로 교체. 전체 스위트 **620 passed + 1 failed**(기존 실패 `test_extract_distribution_close_to_original` — `data/extract_metrics.json` 미포함, 베이스 `main`과 동일). `py_compile` 통과.
+  - 미검증: 라이브 반영은 문대리 머지·배포 후. Gemma 27B 스모크는 이 이슈 범위 밖(별도).
+
 - **Gemma 3 12B(`gemma-3-12b-it`) 연동 (2026-11-29, 이슈 #6, 브랜치 `pickle/6`)**
   - 배경: 이사님 지시로 Google AI Studio API의 Gemma 3 12B를 PrePanel에서 선택해 쓸 수 있게 한다. 기존 `GeminiProvider._call_rest()`는 모델과 무관하게 `thinkingConfig {"thinkingLevel": "LOW"}`를 보냈는데, Gemma는 thinking 모드가 없어 이 필드에 **400 INVALID_ARGUMENT**("Thinking budget is not supported for this model")가 난다. 400은 폴백 마커에 없어 모델·provider 전환도 없이 실행이 끊겼다. `config.py` 모델 목록에도 Gemma가 없어 UI 선택지에 뜨지 않았다.
   - 사양 확인(2026-11-29): 모델 ID `gemma-3-12b-it`, 무료 티어 **30 RPM / 15,000 TPM / 14,400 RPD**(Gemma 3 계열 공통, 등급과 무관하게 동일), 입력 128K·출력은 입력을 뺀 나머지(현재 `GEMINI_MAX_OUTPUT_TOKENS=8192`는 한도 안). `systemInstruction` 미지원 — 보내면 400 "Developer instruction is not enabled for models/gemma-…"이라 시스템 지시는 첫 **user** 턴 앞머리에 합쳐야 한다. 폐기 공지 없음(Gemma 4가 최신이나 Gemma 3 엔드포인트 유지). 출처: Gemma 3 모델 카드, Gemini API rate limits/thinking/deprecations 문서, vercel/ai #6854·agno #3505·google/adk 구현 이력.

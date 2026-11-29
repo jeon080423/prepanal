@@ -255,18 +255,16 @@ def test_generate_falls_back_to_next_model_on_gemma_400(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 6. config·레지스트리: 목록 추가가 기본값·폴백 순서를 바꾸지 않는다
+# 6. config·레지스트리: 404로 확인된 12B는 목록에 없다 (이슈 #14)
+#    — 본문 분기(_is_gemma·_build_body)는 27B 검증을 위해 남긴다.
 # ---------------------------------------------------------------------------
-def test_config_gemini_models_include_gemma_3_12b():
+def test_config_gemini_models_exclude_gemma_3_12b():
     spec = PROVIDER_SPECS["gemini"]
     ids = [m["id"] for m in spec["models"]]
 
-    assert "gemma-3-12b-it" in ids
+    assert "gemma-3-12b-it" not in ids
+    assert not [i for i in ids if i.startswith("gemma")], ids
     assert len(ids) == len(set(ids))  # 중복 없음
-    entry = next(m for m in spec["models"] if m["id"] == "gemma-3-12b-it")
-    for key in ("label", "description", "source"):
-        assert entry.get(key), f"{key} 누락"
-    assert "14,400" in entry["description"]  # RPD 근거가 설명에 남아야 함
 
 
 def test_config_gemini_default_and_fallback_unchanged():
@@ -275,24 +273,36 @@ def test_config_gemini_default_and_fallback_unchanged():
     assert spec["fallback_model"] == "gemini-3.8-flash"
 
 
-def test_registry_gemini_exposes_gemma_but_not_as_default():
+def test_registry_gemini_exposes_no_gemma_and_keeps_order():
     prov = get_provider("gemini")
     ids = [m["id"] for m in prov.models if isinstance(m, dict)]
 
-    assert "gemma-3-12b-it" in ids
+    assert "gemma-3-12b-it" not in ids
     assert prov.default_model == "gemini-3.5-flash-lite"
-    # 목록 순서: Gemma는 맨 뒤 (기본 모델 429 시 다른 Gemini가 먼저)
-    assert ids[-1] == "gemma-3-12b-it"
+    assert ids[0] == "gemini-3.5-flash-lite"
+    assert ids[-1] == "gemini-3.8-flash"
 
 
-def test_candidate_models_put_requested_first_and_gemma_last():
+def test_candidate_models_put_requested_first_and_keep_others():
     prov = get_provider("gemini")
 
-    cand = prov._candidate_models("gemma-3-12b-it")
-    assert cand[0] == "gemma-3-12b-it"
-    assert cand.index("gemma-3-12b-it") < len(cand) - 1
+    cand = prov._candidate_models("gemini-3.6-flash")
+    assert cand[0] == "gemini-3.6-flash"
+    assert set(cand) == {"gemini-3.5-flash-lite", "gemini-3.6-flash",
+                         "gemini-3.8-flash"}
 
     default_cand = prov._candidate_models(prov.default_model)
     assert default_cand[0] == "gemini-3.5-flash-lite"
-    # 폴백 모델(3.8-flash)이 이미 목록에 있어 Gemma가 최후 순번이다
-    assert default_cand.index("gemma-3-12b-it") == len(default_cand) - 1
+    assert "gemma-3-12b-it" not in default_cand
+
+
+def test_candidate_models_still_accept_unlisted_gemma_request():
+    """목록에서 빠져도 요청 문자열은 1순위 후보로 살아남는다(수동 입력·스모크).
+
+    목록 삭제는 '선택지에서 감춤'이지 호출 경로 차단이 아니다 — 27B 스모크는
+    목록 추가 전에도 이 경로로 확인할 수 있어야 한다.
+    """
+    prov = get_provider("gemini")
+    cand = prov._candidate_models("gemma-3-27b-it")
+    assert cand[0] == "gemma-3-27b-it"
+    assert "gemma-3-12b-it" not in cand

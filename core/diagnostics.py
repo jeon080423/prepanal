@@ -683,6 +683,46 @@ def _model_label(value) -> str:
     return text
 
 
+# 실행 상태를 나타내는 접미사 — 모델 ID 자체가 아니다.
+#   ' (키 2/7)'   : providers.GeminiProvider.generate()가 키 라운드로빈 결과에 붙인다.
+#   ' [자동 전환]' : providers.generate()가 provider 간 폴백 결과에 붙인다.
+_KEY_SUFFIX_RE = re.compile(r"\s*\(키\s*\d+\s*/\s*\d+\)\s*$")
+_AUTO_SWITCH_SUFFIX_RE = re.compile(r"\s*\[자동 전환\]\s*$")
+
+
+def normalize_model_id(value) -> str:
+    """모델 표기에서 실행 상태 접미사를 떼어 실제 모델 ID만 남긴다.
+
+    `last_used_model`은 키 라운드로빈·provider 폴백 때문에
+    'gemini-3.5-flash-lite (키 2/7)'처럼 모델 ID가 아닌 꼬리를 달고 온다.
+    이 꼬리를 남긴 채 요청 모델과 문자열 비교하면 같은 모델을 다른 모델로
+    오판한다(4차 ③ 오탐 경고). 접미사만 여러 번 떼고 나머지는 그대로 둔다
+    — 모델 ID의 대소문자·접두(`models/`, `google/`)는 건드리지 않는다.
+    """
+    text = str(value or "").strip()
+    for _ in range(4):
+        before = text
+        text = _KEY_SUFFIX_RE.sub("", text).strip()
+        text = _AUTO_SWITCH_SUFFIX_RE.sub("", text).strip()
+        if text == before:
+            break
+    return text
+
+
+def model_switched(requested_model, used_model) -> bool:
+    """요청 모델과 실제 사용 모델이 '다른 모델'인지 판정한다.
+
+    키 전환(같은 모델·다른 키)이나 표시 접미사 차이는 전환이 아니다.
+    둘 중 하나라도 비어 있으면 판정하지 않는다(False) — 값이 없을 때
+    경고를 띄우면 구버전 프로젝트·CLI 경로에서 오탐이 된다.
+    """
+    requested = normalize_model_id(requested_model).casefold()
+    used = normalize_model_id(used_model).casefold()
+    if not requested or not used:
+        return False
+    return requested != used
+
+
 def format_fallback_warning(requested_model, used_model, reason=None,
                             attempts=None, key_count=None,
                             keys_tried=None) -> str:
