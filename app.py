@@ -3224,7 +3224,7 @@ def step5():
 
     # 진단 findings를 먼저 계산한다 — 최상단 KPI(진단 경고 건수)가 쓰므로
     # 미리보기보다 앞에서 한 번만 계산하고 아래에서 재사용한다.
-    from core.diagnostics import (diagnose, format_cap_summary,
+    from core.diagnostics import (diagnose, format_cap_summary, format_political_block,
                                   reference_distribution_from_records)
     panel_ref = None
     if store.get("persona_source") == "nemotron":
@@ -3318,6 +3318,12 @@ def step5():
             st.metric("정당 분포 보정", format_party_balance(_pb))
         except (TypeError, ValueError):
             pass
+
+    # ①-B 정치 블록 표 표시: services.py가 gen_estimation에 저장한
+    # "정치 블록 표" 요약을 표시한다. 값이 없으면 표시하지 않는다.
+    _pb_block = (store.get("gen_estimation") or {}).get("정치 블록 표")
+    if isinstance(_pb_block, dict) and _pb_block:
+        st.metric("정치 블록 표", format_political_block(_pb_block))
 
     meta = store.get("gen_meta") or {}
     st.caption(SYNTH_LABEL + " 생성 정보는 합성 응답 생성 기록입니다.")
