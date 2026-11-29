@@ -227,7 +227,7 @@ NEMOTRON_TEXT_MAX_CHARS = 550
 
 # 10대 밴드를 여기에 추가하지 말 것: AGE_BANDS는 Nemotron age_band_of의 단일
 
-# 출처라, 추가하면 성인 Nemotron 샘플링 분포가 바뀌어 683/684 회귀가 난다.
+# 출처라, 추가하면 성인 Nemotron 샘플링 분포가 바뀌어 2026-11-20·2026-11-27 조사 회귀가 난다.
 
 AGE_BANDS = [
 
