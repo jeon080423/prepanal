@@ -17,6 +17,7 @@ from config import (AGE_BANDS, NEMOTRON_ALL_FACETS,
                     TRANSCRIPT_EXCERPT_CHARS)
 from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, INTEREST_LEVELS,
                           JOINT_SOURCE, apply_cell_guard, cell_counts)
+from .youth_persona import youth_persona_to_text
 
 
 def weighted_choice(dist: dict[str, float], rng: random.Random) -> str:
@@ -800,6 +801,10 @@ def build_persona_texts(personas: list[dict], rng: random.Random,
             texts.append(nemotron_persona_to_text(
                 p, facets=facets, political_interest=level,
                 political_ideology=ideology))
+        elif persona_source == "youth":
+            # 청소년 모드(#15): 구조화 축만으로 만든 템플릿 프로필.
+            # 정치 관심도·성향 서술을 붙이지 않는다 (요건 ③).
+            texts.append(youth_persona_to_text(p))
         else:
             text = persona_to_text(p)
             if level and POLITICAL_INTEREST_DIM not in p:

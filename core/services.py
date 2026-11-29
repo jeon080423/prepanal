@@ -22,7 +22,8 @@ from config import (DEFAULT_BATCH_SIZE, METHODOLOGY_NOTE,
                     POLITICAL_INTEREST_DIM, POLITICAL_INTEREST_SOURCE,
                     QUESTIONNAIRE_PARSE_CHUNK_CHARS,
                     QUESTIONNAIRE_PARSE_OVERLAP_CHARS, SAMPLE_Q_PATH,
-                    STRATEGY_ORDER)
+                    STRATEGY_ORDER, YOUTH_MODE_LABEL, YOUTH_PROFILE_DIM_ORDER,
+                    YOUTH_SOURCE_NOTE)
 from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, IDEOLOGY_SOURCE,
                           INTEREST_LEVELS, JOINT_SOURCE)
 # 진단·표시 헬퍼 (PR 4차 ③의 format_execution_summary). 알파벳 순서를 지켜
@@ -37,6 +38,8 @@ from .political_block import (detect_political_roles, has_political_cells,
 from .question_types import get_question_type
 from .reserve_cap import summarize_cap_log
 from .strategies import (GenerationContext, get_strategy, select_strategy)
+from .youth_persona import (sample_youth_personas,
+                            youth_profile_columns)
 
 # ----------------------------------------------------------------------------
 # 설문 문항 관리
@@ -857,6 +860,7 @@ class GenerationService:
         use_precision: bool = False,
         generate_fn=None,
         persona_source: str = "manual",
+        respondent_mode: str = "adult",
         nemotron_quotas: dict | None = None,
         nemotron_count_quotas: dict | None = None,
         nemotron_region_level: str = "region",
@@ -875,6 +879,10 @@ class GenerationService:
         persona_source="nemotron"이면 Nemotron 발췌본에서 쿼터대로
         페르소나를 추출한다 (응답 생성 로직은 동일). 메타(출처·쿼터
         달성률·완화 기록)는 self.last_gen_meta에 남긴다.
+
+        persona_source="youth"이면 청소년 축으로 만든 템플릿 프로필 패널을
+        쓴다 (respondent_mode는 자동 "youth" — 정치 축 부여·유보/복합 상한·
+        군소정당 상한·앵커 조건부 전략이 모두 꺼진다, #15).
 
         branching 필드가 있는 문항은 생성 직후 분기 조건을 적용한다:
         원문항에 답하지 않았거나(공란) 트리거와 맞지 않으면 해당 문항은
@@ -899,6 +907,22 @@ class GenerationService:
         rng = random.Random(seed)
         learned = learned or {}
         transcripts = transcripts or []
+        # --- 청소년 모드 (#15): 응답자 모드 확정·불일치 차단 ---
+        # 단일 진실 원천은 persona_source다 (respondent_mode는 파생).
+        # persona_source="youth"면 respondent_mode를 자동으로 "youth"로
+        # 맞추고(기본값 "adult"를 그대로 두고 부르는 기존 호출 호환),
+        # 그 반대(성인 출처인데 youth 모드)는 잘못된 조합이라 거절한다.
+        if respondent_mode not in ("adult", "youth"):
+            raise ValueError(
+                "respondent_mode는 'adult' 또는 'youth'여야 합니다 "
+                f"(받은 값: {respondent_mode!r}).")
+        is_youth = persona_source == "youth"
+        if is_youth:
+            respondent_mode = "youth"
+        elif respondent_mode == "youth":
+            raise ValueError(
+                "respondent_mode='youth'는 persona_source='youth'에서만 "
+                f"쓸 수 있습니다 (받은 persona_source: {persona_source!r}).")
         # --- 배치 체크포인트: 지문 계산·검증 (워커 D) ---
         total_batches = (n + batch_size - 1) // batch_size if n > 0 else 0
         fingerprint = build_checkpoint_fingerprint(
@@ -939,6 +963,7 @@ class GenerationService:
             cache=cache if cache is not None else {},
             generate_fn=generate_fn,
             persona_source=persona_source,
+            respondent_mode=respondent_mode,
             nemotron_facets=(tuple(nemotron_facets)
                              if nemotron_facets is not None else None),
         )
@@ -968,6 +993,13 @@ class GenerationService:
             # _last_axes_info가 last_gen_meta에 잔류하지 않게 초기화한다
             # (gen_service는 모듈 레벨 싱글턴이라 인스턴스가 재사용됨).
             self._last_axes_info = None
+
+        # 청소년 모드(#15): 패널을 배치 루프 전에 한 번에 샘플링한다
+        # (Nemotron과 같은 방식 — 재개 재생성 시 같은 난수 순서가 재현된다).
+        # 정치 관심도·성향 축은 여기서 부여하지 않는다 (요건 ③).
+        youth_panel: list[dict] | None = None
+        if is_youth:
+            youth_panel = sample_youth_personas(persona_dims, n, rng)
 
         # 분기 규칙 컴파일 (문항 목록에서 한 번만 파싱 — 배치마다 반복하지 않음)
         questions_by_id = {q.get("id"): q for q in questions if q.get("id")}
@@ -1017,6 +1049,9 @@ class GenerationService:
                 if persona_source == "nemotron":
                     personas = nemotron_panel[b * batch_size:(b + 1) * batch_size]
                     ctx.nemotron_records = personas
+                elif is_youth:
+                    # 사전 샘플링된 청소년 패널의 배치 슬라이스 (재샘플링 없음).
+                    personas = youth_panel[b * batch_size:(b + 1) * batch_size]
                 else:
                     personas = [sample_persona(persona_dims, rng)
                                 for _ in range(bsize)]
@@ -1146,6 +1181,12 @@ class GenerationService:
                                 persona.get("political_ideology") or
                                 persona.get(POLITICAL_IDEOLOGY_DIM, "")),
                         }
+                    elif is_youth:
+                        # 청소년 모드(#15): 프로필 컬럼 순서·구성을 고정한다
+                        # (학년은 항상, 고교유형은 초·중학생이 빈 값).
+                        # 정치 관심도·성향 컬럼은 만들지 않는다 (요건 ③).
+                        row = {f"프로필_{dim}": persona.get(dim, "")
+                               for dim in YOUTH_PROFILE_DIM_ORDER}
                     else:
                         row = {f"프로필_{dim}": val
                                for dim, val in persona.items()}
@@ -1178,6 +1219,9 @@ class GenerationService:
 
         if persona_source == "nemotron":
             profile_cols = list(self.NEMOTRON_PROFILE_COLS)
+        elif is_youth:
+            # 청소년 모드(#15): 축 순서 고정, 정치 관심도 컬럼 없음.
+            profile_cols = youth_profile_columns(persona_dims)
         else:
             profile_cols = [f"프로필_{dim}" for dim in persona_dims]
             if POLITICAL_INTEREST_DIM not in persona_dims:
@@ -1241,7 +1285,9 @@ class GenerationService:
             self.last_gen_meta["정치 블록 표"] = format_political_block(
                 self.last_estimation.get("정치 블록 표"))
         # C2 (T3-4): 정치 관심도 축의 근거 출처를 결과 메타에 남긴다.
-        self.last_gen_meta["정치 관심도 근거"] = POLITICAL_INTEREST_SOURCE
+        # 청소년 모드는 정치 축을 쓰지 않으므로 이 줄을 넣지 않는다 (#15).
+        if not is_youth:
+            self.last_gen_meta["정치 관심도 근거"] = POLITICAL_INTEREST_SOURCE
         # C3: 교차쿼터 축 부여 결과 (계약 C1의 axes_info). 수동 모드에서는
         # axes_info가 없어 키를 넣지 않는다.
         _axes_info = getattr(self, "_last_axes_info", None)
@@ -1314,6 +1360,16 @@ class GenerationService:
     def _build_gen_meta(persona_source: str,
                         nemotron_meta: dict | None) -> dict:
         """결과 화면·엑셀에 표시할 페르소나 출처 메타 (표시용 문자열 위주)."""
+        if persona_source == "youth":
+            # 청소년 모드(#15): 구조화 축·인구구성 쿼터 근거와 내부 검증 전용
+            # 고지를 남긴다. 성인 앵커·정치 축 근거 문구는 붙이지 않는다.
+            return {
+                "페르소나 출처": YOUTH_MODE_LABEL,
+                "쿼터 근거": YOUTH_SOURCE_NOTE,
+                "청소년 모드 고지": (
+                    "합성 응답입니다 — 실제 아동·청소년의 응답이 아니며 "
+                    "내부 검증 전용입니다."),
+            }
         if persona_source != "nemotron" or not nemotron_meta:
             return {
                 "페르소나 출처": PERSONA_SOURCES["manual"],

@@ -37,6 +37,7 @@ from .political_block import (BLOCK_MIN_RESPONDENTS, CELL_LABELS, ROLE_PARTY,
 from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
 from .reserve_cap import (NO_CAP, apply_reserve_cap, cap_for_level,
                           composite_cap_for_level, composite_labels)
+from .youth_persona import youth_persona_to_text
 
 
 class UnknownStrategyError(ValueError):
@@ -59,6 +60,11 @@ class GenerationContext:
     # nemotron_records는 현재 배치에 샘플링된 Nemotron 레코드 목록.
     persona_source: str = "manual"
     nemotron_records: list[dict] | None = None
+    # 응답자 모드 (#15): "adult"(기본) 또는 "youth". persona_source="youth"에서
+    # 파생되어 services가 채운다. "youth"일 때만 유보·복합 라벨 상한,
+    # 군소정당 상한, 조건부(앵커) 전략이 꺼진다 — 기본값이 "adult"라
+    # 기존 호출부·테스트는 수정 없이 성인 경로 그대로다.
+    respondent_mode: str = "adult"
     # Nemotron 측면 선택 (Phase 2): 프롬프트 조건으로 쓸 페르소나 측면.
     # None이면 기본값(요약+직업). 예: 식생활 조사면 family/culinary 추가.
     nemotron_facets: tuple[str, ...] | None = None
@@ -228,6 +234,10 @@ def _apply_party_balance(ctx: GenerationContext, q: dict, probs: dict,
     - 학습된 분포로 샘플링하는 경로는 LLM 추정이 없어 보정 대상이 아니다
       (이 함수를 부르지 않는다).
     """
+    if getattr(ctx, "respondent_mode", "adult") == "youth":
+        # 청소년 모드(#15): 정당 지지 축이 없어 셀 정보가 전부 None으로
+        # 묶이고, 누적 상한이 성인 기준을 조용히 적용하게 된다 → 차단.
+        return probs, None
     if not is_party_question(q):
         return probs, None
     qtype = get_question_type(q["type"])
@@ -266,6 +276,10 @@ def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
     """
     qtype = get_question_type(q["type"])
     options = qtype.options_for(q)
+    if getattr(ctx, "respondent_mode", "adult") == "youth":
+        # 청소년 모드(#15): 관심도가 None이라 cap_for_level(None)이
+        # 기본 유보 상한(reserve_cap.DEFAULT_RESERVE_CAP)을 조용히 걸게 된다.
+        return probs, None
     pure_cap = cap_for_level("낮음") if level == "낮음" else NO_CAP
     composite_cap = None
     if (not is_party_question(q)) and composite_labels(options):
@@ -360,7 +374,7 @@ class GenerationStrategy(ABC):
                       rng: random.Random) -> list[str]:
         """기본: 인구통계 페르소나. 고정밀 컨텍스트면 인터뷰 기반.
 
-        우선순위: transcripts(고정밀) → nemotron → manual.
+        우선순위: transcripts(고정밀) → nemotron → youth(템플릿) → manual.
         Nemotron이면 personas(또는 ctx.nemotron_records)를 서술 기반
         프로필 텍스트로 합성한다.
         """
@@ -374,6 +388,9 @@ class GenerationStrategy(ABC):
             return build_persona_texts(
                 records, rng, persona_source="nemotron",
                 facets=ctx.nemotron_facets)
+        if ctx.persona_source == "youth":
+            # 청소년 모드(#15): 정치·직업 서술 없는 템플릿 프로필.
+            return [youth_persona_to_text(p) for p in personas]
         return build_persona_texts(personas, rng)
 
 
@@ -512,6 +529,9 @@ class ConditionalElicitationStrategy(DistributionElicitationStrategy):
     def supports(self, q: dict, ctx: GenerationContext) -> bool:
         # 선택형 문항 전부 (학습 분포 문항 포함 — 조건부 prior로 처리).
         # 앵커가 없는 설문이면 일반 분포추출과 동일하게 동작한다.
+        # 청소년 모드(#15): 정치 앵커가 없으므로 2차 조건부 호출을 타지 않는다.
+        if getattr(ctx, "respondent_mode", "adult") == "youth":
+            return False
         return get_question_type(q["type"]).is_choice
 
     def generate(self, ctx, questions, personas, rng) -> list[dict]:
