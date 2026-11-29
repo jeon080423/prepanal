@@ -9,8 +9,10 @@
   2. 재개 시 "N배치 완료, 이어서 진행" 상태가 표시됨
      (format_checkpoint_status + last_resume_info + last_gen_meta).
   3. 세션 캐시가 완료 배치를 커버하면 재개 시 완료 배치에 LLM 재호출이
-     없고 (cache_misses == 0), 캐시가 비어도 결과는 동일하고
-     cache_misses > 0으로 기록됨.
+     없고 (cache_misses == 0). 세션 캐시가 비어 있어도(세션 중단) 체크포인트에
+     함께 실린 재개 캐시로 재호출 0건(이슈 #29). 재개 캐시가 없던 구
+     체크포인트는 예전처럼 재호출되고 cache_misses > 0으로 기록되며
+     결과는 동일하다.
   4. 지문 불일치·seed 없음 체크포인트는 ValueError.
   5. 이미 완료된 체크포인트는 LLM 호출 없이 저장된 행을 그대로 반환.
 """
@@ -264,10 +266,93 @@ def test_resume_row_identical_nemotron(mixed_questions, monkeypatch):
 
 
 # ----------------------------------------------------------------------------
-# 4. 캐시가 비어도 결과는 동일하고 cache_misses에 기록됨
+# 4. 세션 캐시가 완전히 비어 있어도 재개 시 LLM 재호출 0건 (이슈 #29)
+#
+def test_resume_after_session_loss_makes_no_llm_calls(mixed_questions,
+                                                     persona_dims, learned):
+    """라이브 27/60배치 재개에서 "캐시 미커버 27건 LLM 재호출"이 나던 경로.
+
+    세션 중단으로 gen_cache가 비고 durable 체크포인트만 남은 상황을
+    그대로 재현한다: 새 서비스 + 빈 캐시 + 새 LLM 호출 카운터로 재개해도
+    체크포인트에 함께 실린 응답 캐시로 완료 배치가 전부 적중해야 한다.
+    """
+    n, batch_size, seed = 12, 4, 42
+    df_full = GenerationService().generate_responses(
+        mixed_questions, persona_dims, n,
+        **_run_kwargs(mixed_questions, persona_dims, n, seed=seed,
+                      batch_size=batch_size, learned=learned, cache={}))
+
+    # (a) 중단: 배치당 2회 호출(분포추출 1 + 주관식 1) → 5번째 호출에서 실패,
+    #     완료 배치 2개.
+    cache: dict = {}
+    failing = _FailAfter(fake_generate, fail_at=5)
+    svc = GenerationService()
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        svc.generate_responses(
+            mixed_questions, persona_dims, n,
+            **_run_kwargs(mixed_questions, persona_dims, n, seed=seed,
+                          batch_size=batch_size, learned=learned,
+                          cache=cache, generate_fn=failing))
+    ckpt = svc.last_checkpoint
+    assert ckpt["completed_batches"] == 2
+    assert ckpt["replay_cache"], "체크포인트에 재개 캐시가 실려야 한다"
+
+    # (b) 세션 소실 시뮬레이션: 새 서비스·빈 세션 캐시·새 LLM 카운터.
+    svc2 = GenerationService()
+    resumed_llm = _FailAfter(fake_generate, fail_at=10**9)
+    df_resumed = svc2.generate_responses(
+        mixed_questions, persona_dims, n,
+        **_run_kwargs(mixed_questions, persona_dims, n, seed=seed,
+                      batch_size=batch_size, learned=learned,
+                      cache={}, generate_fn=resumed_llm, checkpoint=ckpt))
+    pd.testing.assert_frame_equal(df_resumed, df_full)
+    # 남은 배치 1개 × 전략 2개 = 2회만 호출된다 (완료 배치 2개는 재호출 0).
+    assert len(resumed_llm.calls) == 2
+    info = svc2.last_resume_info
+    assert info["resumed_batches"] == 2
+    assert info["cache_misses"] == 0
+    assert info["cache_covered"] is True
+    assert "캐시 미커버" not in svc2.last_gen_meta["이어서 진행"]
+
+
+def test_resume_cache_survives_durable_roundtrip(mixed_questions,
+                                                persona_dims, learned):
+    """체크포인트가 JSON(Sheets·파일)을 거쳐도 재개 캐시가 복원된다."""
+    n, batch_size, seed = 12, 4, 42
+    df_full = GenerationService().generate_responses(
+        mixed_questions, persona_dims, n,
+        **_run_kwargs(mixed_questions, persona_dims, n, seed=seed,
+                      batch_size=batch_size, learned=learned, cache={}))
+
+    failing = _FailAfter(fake_generate, fail_at=3)
+    svc = GenerationService()
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        svc.generate_responses(
+            mixed_questions, persona_dims, n,
+            **_run_kwargs(mixed_questions, persona_dims, n, seed=seed,
+                          batch_size=batch_size, learned=learned,
+                          cache={}, generate_fn=failing))
+    # durable 저장소가 하는 것과 같은 JSON 직렬화 왕복
+    ckpt = json.loads(json.dumps(svc.last_checkpoint, ensure_ascii=False))
+    assert isinstance(ckpt["replay_cache"], str)
+
+    svc2 = GenerationService()
+    resumed_llm = _FailAfter(fake_generate, fail_at=10**9)
+    df_resumed = svc2.generate_responses(
+        mixed_questions, persona_dims, n,
+        **_run_kwargs(mixed_questions, persona_dims, n, seed=seed,
+                      batch_size=batch_size, learned=learned,
+                      cache={}, generate_fn=resumed_llm, checkpoint=ckpt))
+    pd.testing.assert_frame_equal(df_resumed, df_full)
+    assert len(resumed_llm.calls) == 4  # 남은 2배치 × 2전략 (완료 1배치 재호출 0)
+    assert svc2.last_resume_info["cache_misses"] == 0
+
+
 # ----------------------------------------------------------------------------
-def test_resume_cache_miss_still_identical(mixed_questions, persona_dims,
-                                           learned):
+# 4-B. 구 체크포인트(재개 캐시 없음)는 예전처럼 재호출하고 결과는 동일
+# ----------------------------------------------------------------------------
+def test_legacy_checkpoint_cache_miss_still_identical(mixed_questions,
+                                                      persona_dims, learned):
     n, batch_size, seed = 12, 4, 42
     df_full = GenerationService().generate_responses(
         mixed_questions, persona_dims, n,
@@ -286,19 +371,46 @@ def test_resume_cache_miss_still_identical(mixed_questions, persona_dims,
     ckpt = svc.last_checkpoint
     assert ckpt["completed_batches"] == 1
 
-    # 캐시를 비우고 재개 — 완료 배치 재생성에 LLM 재호출이 발생하지만
-    # 재생성 행은 버리고 체크포인트 행을 쓰므로 최종 결과는 동일하다.
+    # 재개 캐시가 없던 구 체크포인트 — 캐시가 비면 재생성이 LLM을 다시
+    # 부르지만(구 동작), 행은 체크포인트 것을 쓰므로 결과는 동일하다.
+    legacy = {k: v for k, v in ckpt.items() if k != "replay_cache"}
     svc2 = GenerationService()
     df_resumed = svc2.generate_responses(
         mixed_questions, persona_dims, n,
         **_run_kwargs(mixed_questions, persona_dims, n, seed=seed,
                       batch_size=batch_size, learned=learned,
-                      cache={}, generate_fn=failing, checkpoint=ckpt))
+                      cache={}, generate_fn=failing, checkpoint=legacy))
     pd.testing.assert_frame_equal(df_resumed, df_full)
     info = svc2.last_resume_info
     assert info["cache_misses"] == 2  # 완료 배치 1개분의 프롬프트 2건
     assert info["cache_covered"] is False
     assert "캐시 미커버 2건" in svc2.last_gen_meta["이어서 진행"]
+
+
+def test_replay_cache_roundtrip_tolerates_corruption():
+    """압축·복원 왕복과 손상 값 내성 (손상 시 재개를 막지 않고 빈 캐시)."""
+    from core.services import _pack_replay_cache, _unpack_replay_cache
+
+    data = {"abc": '[{"Q1": {"A": 0.3, "B": 0.7}}]', "def": "주관식 응답"}
+    blob = _pack_replay_cache(data)
+    assert isinstance(blob, str) and blob
+    assert _unpack_replay_cache(blob) == data
+    assert _pack_replay_cache({}) == ""
+    assert _unpack_replay_cache("") == {}
+    assert _unpack_replay_cache(None) == {}
+    assert _unpack_replay_cache("not-base64!!") == {}
+    assert _unpack_replay_cache(123) == {}
+    # 실제 배치 응답 규모(페르소나 5명 × 문항 5개)에서는 압축이 원문보다
+    # 작아야 한다 — Sheets 40,000자 청크와 배치당 쓰기 부담(429) 근거.
+    one_batch = json.dumps(
+        [{f"Q{i}": {"전혀 그렇지 않다": 0.1, "그렇지 않은 편이다": 0.25,
+                   "그런 편이다": 0.45, "매우 그렇다": 0.2}
+          for i in range(1, 6)} for _ in range(5)], ensure_ascii=False)
+    many = {f"key{i:03d}": one_batch for i in range(60)}
+    packed = _pack_replay_cache(many)
+    plain_len = len(json.dumps(many, ensure_ascii=False))
+    assert len(packed) < plain_len / 5
+    assert _unpack_replay_cache(packed) == many
 
 
 # ----------------------------------------------------------------------------

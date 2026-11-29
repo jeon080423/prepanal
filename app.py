@@ -3304,8 +3304,10 @@ def step4():
     # 배치 재개 상태 (워커 D + 결함 1 워커 A): 중단된 생성 기록이 있으면 표시한다.
     # 체크포인트는 세션 상태가 아니라 durable 저장소(HybridProjectStore의
     # 체크포인트 전용 경로)에 남는다 — 새로고침 후에도 복원된다.
-    # 세션의 gen_cache(LLM 캐시)만 세션 전용이다 (없어도 재개는 되고
-    # cache_misses로 재호출이 기록된다).
+    # 세션의 gen_cache(LLM 캐시)는 세션 전용이지만, 이제 체크포인트가
+    # 완료 배치의 응답 캐시를 함께 실으므로(이슈 #29) 세션이 끊겨
+    # 재개해도 완료 배치를 LLM으로 다시 부르지 않는다. 캐시를 읽지
+    # 못한 구 체크포인트만 cache_misses로 재호출이 기록된다.
     from core.services import (build_checkpoint_fingerprint,
                                checkpoint_matches, format_checkpoint_status)
     from config import DEFAULT_BATCH_SIZE

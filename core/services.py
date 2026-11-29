@@ -8,6 +8,7 @@ app.py(UI)는 이 서비스들만 호출한다. 비즈니스 로직은 전부 �
 """
 from __future__ import annotations
 
+import base64
 import copy
 import hashlib
 import io
@@ -15,6 +16,8 @@ import json
 import random
 import re
 import unicodedata
+import zlib
+
 import pandas as pd
 from config import (DEFAULT_BATCH_SIZE, METHODOLOGY_NOTE,
                     NEMOTRON_EXTRACT_SIZE, NEMOTRON_EXTRACT_VERSION,
@@ -467,10 +470,27 @@ def _questions_between(order: list[str], source: str, target: str) -> list[str]:
 #   분기(branching) 적용은 난수를 쓰지 않으므로 재생성 시 생략하고,
 #   체크포인트에 저장된 공란 건수를 그대로 이어받는다.
 #
+# 재개 캐시 적재 (2026-11-29, 이슈 #29 — 라이브 27/60배치 재개에서
+# "캐시 미커버 27건 LLM 재호출"):
+#   위 재생성은 캐시(coverage)에 의존하는데 LLM 캐시(gen_cache)는 세션
+#   전용이라 앱 세션이 끊기면 비어 있다. 체크포인트만 durable(Sheets·로컬)
+#   에 남으므로, 세션 중단 후 재개하면 완료 배치가 전부 캐시 미스가 되어
+#   배치 수만큼(전략 그룹 수만큼) LLM을 다시 불렀다 — 27/60배치 재개에서
+#   27건, 684홀드아웃 47/60배치 재개에서 94건(그룹 2개).
+#   그래서 체크포인트 스냅샷에 이번 실행에서 만들어진 LLM 응답 캐시 항목
+#   (프롬프트 해시 키 → 원문 응답)을 함께 싣고, 재개 시 세션 캐시에
+#   선반영한다. 재생성은 캐시 적중으로 LLM 호출 0건이 된다.
+#   프롬프트 원문은 싣지 않는다 — 재생성이 같은 프롬프트를 다시 만들면
+#   키(_cache_key = md5(provider|model|prompt))가 같아 키만으로 적중한다.
+#   응답 원문은 JSON 텍스트라 zlib 압축률이 높아, Sheets checkpoints 시트의
+#   셀당 40,000자 청크와 배치당 1회 쓰기(429 회피) 부담을 늘리지 않는다.
+#   구 체크포인트(replay_cache 없음)는 예전과 같이 세션 캐시에 의존한다.
+#
 # 저장소: 새 외부 저장소는 쓰지 않는다. 체크포인트는 세션 상태
-# (app.py의 store "gen_checkpoint")에 두고, LLM 캐시는 기존 gen_cache
-# dict를 그대로 쓴다. seed가 None이면 중단 전 난수 순서를 재현할 수
-# 없어 재개가 불가하다 — ValueError를 낸다.
+# (app.py의 store "gen_checkpoint")와 durable 체크포인트 전용 경로에
+# 두고, LLM 캐시는 기존 gen_cache dict를 그대로 쓴다(재개 캐시는 그
+# 일부를 체크포인트에 함께 싣는 것). seed가 None이면 중단 전 난수 순서를
+# 재현할 수 없어 재개가 불가하다 — ValueError를 낸다.
 # ----------------------------------------------------------------------------
 # C3: 버전 3으로 상향 — C3 이전 체크포인트는 지문이 동일해 diverged로
 # 차단되지 않았으므로, 버전 불일치로 차단한다 (C2 C-1 교훈과 동일).
@@ -625,10 +645,48 @@ def format_checkpoint_status(checkpoint) -> str:
         return "이어서 진행 가능한 중단 기록이 있습니다."
 
 
+def _pack_replay_cache(cache: dict | None) -> str:
+    """재개 캐시({프롬프트 해시 키: LLM 원문 응답})를 체크포인트용 문자열로 압축.
+
+    프롬프트 원문은 싣지 않는다 — 재생성이 같은 프롬프트를 다시 만들면
+    키가 같아 키만으로 적중한다. 응답 원문은 JSON 텍스트라 zlib 압축률이
+    높고(보통 1/5~1/10), Sheets checkpoints 시트는 40,000자 청크로 나눠
+    쓰므로 작을수록 배치당 쓰기 부담·429 위험이 적다.
+    """
+    if not cache:
+        return ""
+    payload = json.dumps({str(k): str(v) for k, v in cache.items()},
+                         ensure_ascii=False)
+    return base64.b64encode(zlib.compress(payload.encode("utf-8"))).decode("ascii")
+
+
+def _unpack_replay_cache(blob) -> dict[str, str]:
+    """_pack_replay_cache 역변환. 구 체크포인트·손상 값이면 빈 dict.
+
+    재개 캐시는 재호출을 줄이는 최적화일 뿐이라, 읽지 못해도 재개를
+    막지 않는다 (예전처럼 캐시 미스로 재호출될 뿐이다).
+    """
+    if not isinstance(blob, str) or not blob:
+        return {}
+    try:
+        raw = zlib.decompress(base64.b64decode(blob.encode("ascii")))
+        data = json.loads(raw.decode("utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items()}
+
+
 def _make_checkpoint(fingerprint: dict, completed_batches: int,
                      rows: list[dict], branch_blanked: dict,
-                     cache_misses: int) -> dict:
-    """배치 완료 시점 스냅샷 (행은 복사해 이후 append에 오염되지 않게 한다)."""
+                     cache_misses: int,
+                     replay_cache: dict | None = None) -> dict:
+    """배치 완료 시점 스냅샷 (행은 복사해 이후 append에 오염되지 않게 한다).
+
+    replay_cache는 이번 실행에서 만들어진 LLM 응답 캐시 항목이다. 재개 시
+    세션 캐시에 선반영해 완료 배치 재생성이 LLM을 다시 부르지 않게 한다.
+    """
     return {
         "version": _CHECKPOINT_VERSION,
         "fingerprint": dict(fingerprint),
@@ -637,6 +695,8 @@ def _make_checkpoint(fingerprint: dict, completed_batches: int,
         "rows": [dict(r) for r in rows],
         "branch_blanked": dict(branch_blanked),
         "cache_misses": int(cache_misses),
+        # 재개 캐시 (압축·base64). 없으면 빈 문자열 — 구 체크포인트와 호환.
+        "replay_cache": _pack_replay_cache(replay_cache),
         "status": "partial",
     }
 
@@ -970,6 +1030,26 @@ class GenerationService:
                              if nemotron_facets is not None else None),
         )
 
+        # 재개 캐시(이슈 #29): 체크포인트에 함께 실린 이번 실행의 LLM 응답을
+        # 세션 캐시에 선반영한다. 세션 캐시(gen_cache)는 앱 세션이 끊기면
+        # 비지만 체크포인트는 durable로 남으므로, 이게 없으면 재개 재생성이
+        # 완료 배치를 LLM으로 다시 부른다(27/60배치 → 27건 재호출).
+        # 세션에 이미 있는 값은 덮어쓰지 않는다 (같은 프롬프트면 같은 응답).
+        if checkpoint is not None:
+            for _k, _v in _unpack_replay_cache(
+                    checkpoint.get("replay_cache")).items():
+                ctx.cache.setdefault(_k, _v)
+        # 다음 스냅샷이 실을 캐시 항목 — 재개로 복원된 항목과 이번 실행에서
+        # 새로 만들어진 항목을 모두 담는다(앞 배치 커버리지가 다음
+        # 체크포인트에서 빠지면 재개 때 다시 재호출된다).
+        replay_cache: dict[str, str] = dict(ctx.cache)
+
+        def _absorb_cache() -> None:
+            """이번 배치까지 생긴 캐시 항목을 재개 캐시에 반영한다."""
+            for _k, _v in ctx.cache.items():
+                if _k not in replay_cache:
+                    replay_cache[_k] = _v
+
         # Nemotron 모드: 전체 패널을 한 번에 쿼터대로 추출한다
         # (배치별 추출보다 쿼터 달성률이 정확하다).
         nemotron_panel: list[dict] | None = None
@@ -1103,6 +1183,9 @@ class GenerationService:
                     # 실제로 돌린 호출의 재시도 횟수는 기록한다.
                     retry_counts.append(max(0, _max_attempts - 1))
                     cache_misses += len(set(ctx.cache) - _keys_before)
+                    # 이 배치에서 새로 생긴 응답(구 체크포인트 재생성 = 캐시
+                    # 미스로 다시 부른 것)도 다음 스냅샷이 실어 둔다.
+                    _absorb_cache()
                     if progress_cb:
                         progress_cb((b + 1) / total_batches)
                     continue
@@ -1201,8 +1284,10 @@ class GenerationService:
                 # checkpoint_cb로 이 스냅샷을 세션 상태에 저장한다.
                 # progress_cb보다 먼저 저장한다 — 진행률 표시에서 예외가
                 # 나도 막 완료된 배치는 잃지 않기 위함.
+                _absorb_cache()
                 snap = _make_checkpoint(
-                    fingerprint, b + 1, rows, branch_blanked, cache_misses)
+                    fingerprint, b + 1, rows, branch_blanked, cache_misses,
+                    replay_cache=replay_cache)
                 self.last_checkpoint = snap
                 if checkpoint_cb:
                     checkpoint_cb(snap)
