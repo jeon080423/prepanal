@@ -712,9 +712,160 @@ def _render_product_page():
         "**다음 검증** — 다음 주간 조사(12월 4일 발표 예상)를 발표 후 홀드아웃으로 검증합니다. "
         "새 검증 결과가 나오면 이 페이지의 수치도 함께 갱신합니다."
     )
+    # 서브 메뉴: 기존 조사와 결과 비교 페이지로 이동
+    if st.button("기존 조사와 결과 비교 보기 →", key="btn_product_to_benchmark", use_container_width=True):
+        st.session_state["show_product"] = False
+        st.session_state["show_benchmark"] = True
+        st.query_params.clear()
+        st.rerun()
     st.divider()
     # 모델 상세 설명 (이론적 배경 본문 재사용)
     _render_theory_content()
+
+
+def _render_benchmark_page():
+    """기존 조사와 결과 비교 페이지 — 합성 응답 vs 공개 주간 여론조사 실측 문항별 대조.
+
+    모델 대표성 페이지의 서브 메뉴로 들어온다. 로그인 여부와 무관하게 보인다.
+    비교 대상 조사의 수행 기관명은 페이지에 노출하지 않는다.
+    수치는 5차 검증 비교표(문항별 시트)에서 가져온 값이다.
+    """
+    # 상단: 뒤로(모델 대표성으로) + 앱으로/로그인 — 양쪽 버튼을 같은 너비·같은 높이로 맞춤
+    c_back, c_spacer, c_go = st.columns([1, 4, 1], vertical_alignment="center")
+    with c_back:
+        if st.button("← 모델 대표성", key="btn_benchmark_back_product", use_container_width=True):
+            st.session_state["show_benchmark"] = False
+            st.session_state["show_product"] = True
+            st.query_params.clear()
+            st.rerun()
+    with c_go:
+        if is_code_verified():
+            if st.button("앱으로 →", key="btn_benchmark_go_app", use_container_width=True):
+                st.session_state["show_benchmark"] = False
+                st.query_params.clear()
+                st.rerun()
+        else:
+            if st.button("로그인", key="btn_benchmark_login", use_container_width=True):
+                _enter_app()
+    # 타이틀 — 모델 대표성 페이지와 같은 타이포그래피(HTML)
+    st.markdown(
+        '<div style="padding: 0.4rem 0 0.2rem 0;">'
+        '<div style="font-size:2rem; font-weight:800; line-height:1.3; letter-spacing:-0.02em; color:#17242C;">'
+        "기존 조사와 결과 비교</div>"
+        '<div style="font-size:1.02rem; line-height:1.65; color:#5A6E6B; margin-top:0.6rem;">'
+        "합성 응답 300명과 공개 주간 여론조사 실측을 문항별로 대조한 결과</div>"
+        "</div>",
+        unsafe_allow_html=True,
+    )
+    st.divider()
+    st.markdown(
+        "비교 대상은 공개된 주간 여론조사의 실측 결과입니다. 조사 수행 기관명은 공개하지 않습니다. "
+        "합성 응답은 5차 검증 빌드 기준 300명, 실측은 조사별 n=1,000~1,001명입니다. "
+        "차이는 합성 응답에서 실측을 뺀 값(%p)입니다. 1순위 일치는 합성 1위 답과 실제 1위 답이 같은지 여부입니다."
+    )
+    # 2026-11-20 조사 (4문항)
+    st.markdown(
+        '<div style="font-size:1.35rem; font-weight:800; letter-spacing:-0.02em; color:#17242C; margin:0.4rem 0 0.8rem 0;">'
+        "2026-11-20 조사 — 4문항</div>"
+        '<div style="font-size:1rem; line-height:1.65; color:#17242C;">'
+        "평균 MAE 2.65%p · Q2 TVD 10.5%p · 1순위 일치 3/4</div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown("**Q1 · 직무 평가** — MAE 2.6 / TVD 3.8 · 1순위 일치 ✓")
+    st.markdown(
+        "| 보기 | 기존 조사(%) | 합성 응답(%) | 차이(%p) |\n"
+        "|---|---|---|---|\n"
+        "| 잘못하고 있다 | 49 | 47.7 | -1.3 |\n"
+        "| 잘하고 있다 | 40 | 38.0 | -2.0 |\n"
+        "| 어느 쪽도 아니다 / 잘 모르겠다(의견 유보) | 10 | 14.3 | +4.3 |"
+    )
+    st.markdown("**Q2 · 정당 지지도** — MAE 3.0 / TVD 10.5 · 1순위 불일치 ✗ (합성 1위 국민의힘, 실제 1위 더불어민주당)")
+    st.markdown(
+        "| 보기 | 기존 조사(%) | 합성 응답(%) | 차이(%p) |\n"
+        "|---|---|---|---|\n"
+        "| 더불어민주당 | 36 | 26.0 | -10.0 |\n"
+        "| 국민의힘 | 28 | 30.7 | +2.7 |\n"
+        "| 지지하는 정당 없다 / 잘 모르겠다 | 28 | 32.7 | +4.7 |\n"
+        "| 조국혁신당 | 3 | 4.0 | +1.0 |\n"
+        "| 개혁신당 | 2 | 3.3 | +1.3 |\n"
+        "| 진보당 | 1 | 1.7 | +0.7 |\n"
+        "| 이외 정당/단체 | 1 | 1.7 | +0.7 |"
+    )
+    st.markdown("**Q3 · 선거 기대(견제/지원)** — MAE 2.2 / TVD 3.3 · 1순위 일치 ✓")
+    st.markdown(
+        "| 보기 | 기존 조사(%) | 합성 응답(%) | 차이(%p) |\n"
+        "|---|---|---|---|\n"
+        "| 현 정부를 견제하기 위해 야당 후보가 많이 당선돼야 한다 | 47 | 43.7 | -3.3 |\n"
+        "| 현 정부를 지원하기 위해 여당 후보가 많이 당선돼야 한다 | 37 | 39.0 | +2.0 |\n"
+        "| 잘 모르겠다(의견 유보) | 16 | 17.3 | +1.3 |"
+    )
+    st.markdown("**Q4 · 경기 전망** — MAE 2.8 / TVD 5.5 · 1순위 일치 ✓")
+    st.markdown(
+        "| 보기 | 기존 조사(%) | 합성 응답(%) | 차이(%p) |\n"
+        "|---|---|---|---|\n"
+        "| 나빠질 것 | 38 | 37.0 | -1.0 |\n"
+        "| 비슷할 것 | 30 | 29.0 | -1.0 |\n"
+        "| 좋아질 것 | 26 | 23.0 | -3.0 |\n"
+        "| 잘 모르겠다(의견 유보) | 5 | 11.0 | +6.0 |"
+    )
+    st.divider()
+    # 2026-11-27 조사 (5문항)
+    st.markdown(
+        '<div style="font-size:1.35rem; font-weight:800; letter-spacing:-0.02em; color:#17242C; margin:0.4rem 0 0.8rem 0;">'
+        "2026-11-27 조사 — 5문항</div>"
+        '<div style="font-size:1rem; line-height:1.65; color:#17242C;">'
+        "평균 MAE 3.92%p · Q2 TVD 6.8%p · 1순위 일치 3/5</div>",
+        unsafe_allow_html=True,
+    )
+    st.markdown("**Q1 · 직무 평가** — MAE 1.6 / TVD 2.3 · 1순위 일치 ✓")
+    st.markdown(
+        "| 보기 | 기존 조사(%) | 합성 응답(%) | 차이(%p) |\n"
+        "|---|---|---|---|\n"
+        "| 잘못하고 있다 | 50 | 49.0 | -1.0 |\n"
+        "| 잘하고 있다 | 41 | 39.7 | -1.3 |\n"
+        "| 어느 쪽도 아니다 / 잘 모르겠다(의견 유보) | 9 | 11.3 | +2.3 |"
+    )
+    st.markdown("**Q2 · 정당 지지도** — MAE 2.0 / TVD 6.8 · 1순위 불일치 ✗ (합성 1위 국민의힘, 실제 1위 더불어민주당)")
+    st.markdown(
+        "| 보기 | 기존 조사(%) | 합성 응답(%) | 차이(%p) |\n"
+        "|---|---|---|---|\n"
+        "| 더불어민주당 | 37 | 30.7 | -6.3 |\n"
+        "| 국민의힘 | 30 | 34.7 | +4.7 |\n"
+        "| 지지하는 정당 없다 / 잘 모르겠다 | 26 | 26.0 | 0.0 |\n"
+        "| 조국혁신당 | 4 | 4.3 | +0.3 |\n"
+        "| 개혁신당 | 2 | 3.0 | +1.0 |\n"
+        "| 이외 정당/단체 | 1 | 1.3 | +0.3 |\n"
+        "| 진보당 | 1 | 0.0 | -1.0 |"
+    )
+    st.markdown("**Q3 · 계엄 관련 인식** — MAE 8.9 / TVD 13.3 · 1순위 일치 ✓")
+    st.markdown(
+        "| 보기 | 기존 조사(%) | 합성 응답(%) | 차이(%p) |\n"
+        "|---|---|---|---|\n"
+        "| 내란이다 | 57 | 43.7 | -13.3 |\n"
+        "| 내란이 아니다 | 31 | 32.0 | +1.0 |\n"
+        "| 잘 모르겠다(의견 유보) | 12 | 24.3 | +12.3 |"
+    )
+    st.markdown("**Q4 · 판결 평가** — MAE 4.0 / TVD 6.0 · 1순위 일치 ✓")
+    st.markdown(
+        "| 보기 | 기존 조사(%) | 합성 응답(%) | 차이(%p) |\n"
+        "|---|---|---|---|\n"
+        "| 잘못된 판결이다 | 46 | 40.0 | -6.0 |\n"
+        "| 잘된 판결이다 | 31 | 35.0 | +4.0 |\n"
+        "| 잘 모르겠다(의견 유보) | 23 | 25.0 | +2.0 |"
+    )
+    st.markdown("**Q5 · 찬반 문항** — MAE 3.1 / TVD 4.7 · 1순위 불일치 ✗ (합성 1위 찬성한다, 실제 1위 반대한다)")
+    st.markdown(
+        "| 보기 | 기존 조사(%) | 합성 응답(%) | 차이(%p) |\n"
+        "|---|---|---|---|\n"
+        "| 반대한다 | 42 | 38.0 | -4.0 |\n"
+        "| 찬성한다 | 35 | 39.7 | +4.7 |\n"
+        "| 잘 모르겠다(의견 유보) | 23 | 22.3 | -0.7 |"
+    )
+    st.divider()
+    st.markdown(
+        "이 페이지는 합성응답자의 검증 기록입니다. 합성 응답은 본조사 전 파일럿 검증용이며 실측을 대체하지 않습니다. "
+        "새 검증 결과가 나오면 이 페이지의 수치도 함께 갱신합니다."
+    )
 
 
 def _render_update_log_page():
@@ -3598,6 +3749,12 @@ if st.query_params.get("page") == "product":
     st.session_state["show_product"] = True
 if st.session_state.get("show_product", False):
     _render_product_page()
+    st.stop()
+# 쿼리파라미터 ?page=benchmark 와 show_benchmark 세션 상태를 동기화
+if st.query_params.get("page") == "benchmark":
+    st.session_state["show_benchmark"] = True
+if st.session_state.get("show_benchmark", False):
+    _render_benchmark_page()
     st.stop()
 if st.session_state.get("show_landing", False) or not is_code_verified():
     _render_landing()
