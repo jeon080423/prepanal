@@ -4,6 +4,15 @@
 
 ## 2026-11-29
 
+- **청소년 모드 코어 — 청소년 축·템플릿 프로필·정치/상한 차단 (2026-11-29, 이슈 #15, 브랜치 `pickle/15`)**
+  - 배경: 성인 페르소나(Nemotron은 만 19세 이상만 포함)로는 2024 아동·청소년 인권실태조사 기반 설문을 생성할 수 없다. 설계 문서 `youth-mode-design.md`의 3분할 중 **코어(A1)**만 구현한다. 앱 UI는 이 이슈에서 바꾸지 않는다(`PERSONA_SOURCES`에 youth 미추가 → 라이브에서 선택 불가, 성인 2026-11-20·2026-11-27·2026-10-30 조사 회귀 0).
+  - 신규 `core/youth_persona.py`: `sample_youth_personas(dims, n, rng)` / `youth_age_of(학년)` / `youth_persona_to_text(p)` / `youth_profile_columns(dims)` / `default_youth_dims()` / `validate_youth_dims(dims)` / 내부 `_exact_counts(dist, n)`(최대잔여법). 순수 함수 — LLM·IO·전역 상태·정치 축 없음.
+  - 축·쿼터 `config.py`: `YOUTH_SCHOOL_LEVELS`·`YOUTH_SCHOOL_QUOTAS`(34.2/33.5/32.3, 표 Ⅰ-1 전체 표본), `YOUTH_GRADES`·`YOUTH_GRADE_SHARES`(학교급 내 조건부, 2023 교육통계 모집단 학생 수), `YOUTH_AGE_BY_GRADE`(초4=10 … 고3=18), `YOUTH_DEFAULT_DIMS`(성별·지역 3분류·가족유형·학업성적·경제수준·고교유형), `YOUTH_PROFILE_DIM_ORDER`(스키마 고정), `YOUTH_TEXT_MAX_CHARS=200`, `YOUTH_MODE_LABEL`·`YOUTH_SOURCE_NOTE`, `AGE_BANDS` 주석 경고(10대 밴드 추가 금지), `METHODOLOGY_NOTE` 항목 8. **문항별 응답 분포(타겟)는 저장소에 넣지 않는다** — 인구구성 쿼터만 둔다.
+  - 격리: `persona_source="youth"` 단일 스위치. `core/persona.py build_persona_texts`에 youth 분기 1개, `core/strategies.py`는 `GenerationContext.respondent_mode="adult"`(파생값) 추가 + `persona_texts()` youth 분기 + `_apply_cap_for_respondent`·`_apply_party_balance` 청소년 조기 반환 + `ConditionalElicitationStrategy.supports()` youth 제외. `core/services.py`는 `generate_responses(respondent_mode=...)`·패널 사전 샘플링(배치 루프 전 1회, Nemotron과 같은 재개 재현 방식)·행/`profile_cols`·`_build_gen_meta` youth 분기(출처·쿼터 근거·내부 검증 전용 고지, 정치 관심도 근거 문구 미부착). `build_checkpoint_fingerprint`는 **무변경**(성인 진행 중 체크포인트 재개 호환, `_CHECKPOINT_VERSION` 유지).
+  - 학교급만 최대잔여법 정확 배분(n=300 → 103/100/97, seed 무관). 나머지 축은 비율 독립 샘플링.
+  - 테스트: 신규 `tests/test_youth_persona.py` 26건 + `tests/test_youth_mode_isolation.py` 18건. 격리는 ① 정치 축 함수 monkeypatch 예외화 → 청소년 생성 완주 ② 정치 컬럼 부재 ③ 상한(순수·복합)·군소정당 상한 미적용(성인 대조군은 발동) ④ 조건부 전략 미선택(성인 대조군은 선택) ⑤ 역방향 — 성인 수동·Nemotron 생성에서 청소년 모듈 호출 시 예외 ⑥ **성인 골든 해시**(#15 착수 전 main `78a2f42`에서 같은 fake LLM·seed 12345로 채취, 바이트 동일 확인) ⑦ 지문 키 집합 불변·청소년 지문 분리 ⑧ 청소년 체크포인트 재개. 전체 스위트 **751 passed + 1 failed** — 실패는 기존 `test_extract_distribution_close_to_original`(`data/extract_metrics.json` 미포함, 베이스 `main`에서도 동일 실패). 신규 실패 0.
+  - 범위 밖(다음 이슈): `PERSONA_SOURCES` 등록·2·4·5단계 UI·`block_joint.supports()` youth 제외 가드·`core/youth_anchor.py`는 #16, 판정 도구(MAE·TVD·방향)는 #17. 라이브 300명 생성·판정 전이므로 청소년 모드의 MAE·TVD는 미측정이다.
+
 - **④-A 거시·주택시장 맥락 스냅샷 빌더 (2026-11-29, 이슈 #20, 브랜치 `pickle/20`)**
   - 배경: 680 Q1·Q2 오차가 개인 조건화 실패가 아니라 **전역 수준 이동**(집값 '오를 것' 35.0 vs 실제 53, '내릴 것' 27.3 vs 14; 이념·관심도·연령·지역 어느 하위집단도 31~40%)이라, 모델에 "지금 주택시장이 어떤 국면인가"라는 **전역 정보**를 주는 것이 대응 처방이다(설계 문서 §4.2 ④-A).
   - 변경: ① `core/macro_context.py` 신설 — 스냅샷 JSON → 분포추출 프롬프트 블록(순수 함수·네트워크 없음). `build(questions, survey_month)` / `render_block` / `select_snapshot` / `detect_housing_topic` / `summarize_macro_context`. ② `data/macro_series.yaml` — 지표 스펙(ECOS 722Y001·KOSIS 408 DT_30404_C012/C013 후보, 단위·변환·우선순위·항목별 확인 기록). ③ `data/macro_context/2026-10.json`·`2026-11.json` — 월별 확정 스냅샷 2건. ④ `tests/test_macro_context.py` 신규 37건.
