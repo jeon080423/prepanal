@@ -30,6 +30,10 @@ from . import providers as providers_mod
 from .party_balance import (MINOR_PARTY_CAP, PartyBalanceTracker,
                             is_party_question)
 from .persona import build_persona_texts, persona_to_text
+from .political_block import (BLOCK_MIN_RESPONDENTS, CELL_LABELS, ROLE_PARTY,
+                              build_block_prompt, detect_political_roles,
+                              parse_block_table, persona_cell,
+                              roles_are_usable, sample_from_block)
 from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
 from .reserve_cap import (NO_CAP, apply_reserve_cap, cap_for_level,
                           composite_cap_for_level, composite_labels)
@@ -624,6 +628,204 @@ class ConditionalElicitationStrategy(DistributionElicitationStrategy):
 
 
 # ----------------------------------------------------------------------------
+# 3-3) 정치 블록 공동 추출 — 9셀 조건부 표 실행당 1회 추출 (4차 ①-B)
+# ----------------------------------------------------------------------------
+# 표가 아직 만들어지지 않았을 때와 만들기에 실패했을 때를 구분하기 위한 센티널.
+_TABLE_UNSET = object()
+
+
+class BlockJointStrategy(GenerationStrategy):
+    """정치 블록 공동 추출 — 관심도×이념 9셀 × (정당 → 직무·견제·전망) 표.
+
+    정치 문항(Q2 정당 지지 + 직무·견제·전망)을 응답자별로 따로 추정하지 않고,
+    실행당 1회 추출한 조건부 표에서 응답자별로 **정당을 먼저 뽑고 나머지
+    정치 문항은 그 정당 블록 행에서** 뽑는다. 표는 `ctx.cache`를 거쳐 한 번만
+    LLM에 요청하므로 배치(5명)마다 호출하지 않는다.
+
+    지원 조건(`supports`) — 하나라도 어긋나면 기존 경로로 자동 폴백:
+      · 정치 역할 2개 이상 + 정당 지지 역할 포함(표의 키가 정당이다)
+      · 응답자 300명 이상(BLOCK_MIN_RESPONDENTS)
+      · 관심도×성향 셀 정보가 부여되는 프로젝트(직접 분포 두 차원 또는 Nemotron)
+      · 해당 문항이 단일선택·선택형이고, 정당 문항에 학습 분포가 없을 것
+
+    폴백: 표 추출·검증이 3회 모두 실패하면 ConditionalElicitationStrategy로
+    그 문항들을 넘긴다(예외를 밖으로 던지지 않는다 — 실행이 죽지 않는다).
+    """
+
+    name = "block_joint"
+    label = "정치 블록 공동 추출"
+    description = (
+        "관심도×이념 9셀 × (정당 지지 → 직무·견제·전망) 조건부 표를 실행당 "
+        "1회 추출해 셀마다 공유하고, 정당을 먼저 뽑아 나머지 정치 문항을 "
+        "그 정당 블록 행에서 샘플링 (앵커 일관성·이념 조건화)"
+    )
+
+    TABLE_ATTEMPTS = 3
+
+    # -- 지원 조건 ---------------------------------------------------------
+    def supports(self, q: dict, ctx: GenerationContext) -> bool:
+        roles = getattr(ctx, "political_roles", None) or {}
+        if not roles or not roles_are_usable(roles):
+            return False
+        qid = q.get("id")
+        if qid not in roles:
+            return False
+        try:
+            qtype = get_question_type(str(q.get("type") or "single"))
+        except Exception:
+            return False
+        if not qtype.is_choice or str(q.get("type") or "single") != "single":
+            return False
+        try:
+            n_resp = int(getattr(ctx, "n_resp", 0) or 0)
+        except (TypeError, ValueError):
+            n_resp = 0
+        if n_resp < BLOCK_MIN_RESPONDENTS:
+            return False
+        if not getattr(ctx, "political_cells_ready", False):
+            return False
+        # 정당 문항에 학습 분포가 있으면 표를 만들 키가 없다.
+        party_qids = [pq for pq, role in roles.items() if role == ROLE_PARTY]
+        if any(_has_learned_dist({"id": pq}, ctx) for pq in party_qids):
+            return False
+        # 조건부로 쓸 문항이 하나도 남지 않으면(모두 학습 분포) 표가 무의미하다.
+        cond_qids = [cq for cq, role in roles.items()
+                     if role != ROLE_PARTY
+                     and not _has_learned_dist({"id": cq}, ctx)]
+        if not cond_qids:
+            return False
+        return True
+
+    # -- 표 1회 추출 (ctx 캐시 + LLM 캐시) -----------------------------------
+    def _table(self, ctx: GenerationContext, questions: list[dict]) -> dict:
+        cached = getattr(ctx, "_political_block_table", _TABLE_UNSET)
+        if cached is not _TABLE_UNSET:
+            if cached is None:
+                raise ValueError(getattr(ctx, "_political_block_error",
+                                         "정치 블록 표 추출 실패"))
+            return cached
+        roles = (getattr(ctx, "political_roles", None)
+                 or detect_political_roles(questions))
+        try:
+            prompt = build_block_prompt(roles, CELL_LABELS, questions)
+        except Exception as e:  # 문항 구조가 이상해도 실행을 죽이지 않는다
+            ctx._political_block_table = None
+            ctx._political_block_error = f"프롬프트 생성 실패: {e}"
+            raise ValueError(ctx._political_block_error) from None
+        key = _cache_key(ctx.provider_id, ctx.model, prompt)
+        last_err: ValueError | None = None
+        for attempt in range(self.TABLE_ATTEMPTS):
+            if attempt > 0:
+                # 캐시된 잘린 응답을 그대로 다시 파싱하지 않도록 지운다.
+                ctx.cache.pop(key, None)
+            try:
+                raw = cached_generate(ctx, prompt)
+                table = parse_block_table(raw, CELL_LABELS, questions)
+            except Exception as e:
+                # 표 추출·검증·프로바이더 오류 — 재시도 후 기존 경로 폴백.
+                last_err = ValueError(str(e) or type(e).__name__)
+                ctx.last_call_attempts = attempt + 1
+                continue
+            ctx.last_call_attempts = attempt + 1
+            table["attempts"] = attempt + 1
+            ctx._political_block_table = table
+            return table
+        ctx._political_block_table = None
+        ctx._political_block_error = str(last_err)
+        ctx.last_call_attempts = self.TABLE_ATTEMPTS
+        raise ValueError(str(last_err))
+
+    # -- 계측 로그 ----------------------------------------------------------
+    @staticmethod
+    def _init_log(ctx: GenerationContext, table: dict) -> dict:
+        log = getattr(ctx, "political_block_log", None)
+        if isinstance(log, dict) and log.get("used"):
+            return log
+        log = {
+            "used": True,
+            "status": "사용",
+            "attempts": int(table.get("attempts") or 0),
+            "cells": len(table.get("cell_labels") or CELL_LABELS),
+            "respondents": 0,
+            "cell_fallback": 0,
+            "block_counts": {},
+            "party_dist": {cell: dict(row["party"])
+                           for cell, row in table["cells"].items()},
+            "direction": dict(table.get("direction") or {}),
+            "error": "",
+            "table": table,
+        }
+        ctx.political_block_log = log
+        return log
+
+    def _record_fallback(self, ctx: GenerationContext, err) -> None:
+        log = getattr(ctx, "political_block_log", None)
+        if isinstance(log, dict) and log.get("used"):
+            # 이미 표가 만들어진 실행 — 폴백 정보로 덮어쓰지 않는다.
+            return
+        ctx.political_block_log = {
+            "used": False,
+            "status": "추출 실패 → 기존 경로(conditional)",
+            "attempts": self.TABLE_ATTEMPTS,
+            "cells": len(CELL_LABELS),
+            "respondents": 0,
+            "cell_fallback": 0,
+            "block_counts": {},
+            "party_dist": {},
+            "direction": {},
+            "error": str(err),
+            "table": None,
+        }
+
+    # -- 생성 ---------------------------------------------------------------
+    def generate(self, ctx, questions, personas, rng) -> list[dict]:
+        active = [q for q in questions if self.supports(q, ctx)]
+        if not active:
+            return [{} for _ in personas]
+        try:
+            table = self._table(ctx, active)
+        except ValueError as e:
+            # 자동 폴백: 앵커 연동 조건부 경로로 넘긴다(기존 동작).
+            self._record_fallback(ctx, e)
+            return ConditionalElicitationStrategy().generate(
+                ctx, active, personas, rng)
+        log = self._init_log(ctx, table)
+        qmap = {q["id"]: q for q in active}
+        out: list[dict] = [{} for _ in personas]
+        for i, persona in enumerate(personas):
+            level = _interest_level(persona)
+
+            def adjust(qid, probs, _persona=persona, _level=level):
+                """상한 배선 — ①-A(군소)·②(복합/순수 유보)를 표 위에 그대로 건다."""
+                q = qmap.get(qid)
+                if q is None:
+                    return probs
+                probs, _cap_info = _apply_cap_for_respondent(
+                    ctx, q, probs, _level)
+                probs, _pb_info = _apply_party_balance(
+                    ctx, q, probs, _persona)
+                return probs
+
+            res = sample_from_block(table, persona_cell(persona), rng,
+                                    adjust=adjust)
+            est_row: dict[str, dict[str, float]] = {}
+            unm_row: dict[str, dict[str, float]] = {}
+            for qid, ans in res["answers"].items():
+                out[i][qid] = ans
+                est_row[qid] = res["probs"].get(qid, {})
+                unm_row[qid] = {}
+            ctx.batch_estimates.append(est_row)
+            ctx.batch_unmatched.append(unm_row)
+            log["respondents"] = int(log.get("respondents") or 0) + 1
+            if res.get("cell_fallback"):
+                log["cell_fallback"] = int(log.get("cell_fallback") or 0) + 1
+            block_counts = log.setdefault("block_counts", {})
+            block = str(res.get("block") or "")
+            block_counts[block] = int(block_counts.get(block, 0)) + 1
+        return out
+
+
+# ----------------------------------------------------------------------------
 # 4) 주관식 — LLM 배치 생성
 # ----------------------------------------------------------------------------
 class OpenEndedGenerationStrategy(GenerationStrategy):
@@ -692,6 +894,7 @@ def select_strategy(q: dict, ctx: GenerationContext,
 
 register_strategy(LearnedDistributionStrategy())
 register_strategy(PrecisionGenerationStrategy())
+register_strategy(BlockJointStrategy())
 register_strategy(ConditionalElicitationStrategy())
 register_strategy(DistributionElicitationStrategy())
 register_strategy(OpenEndedGenerationStrategy())

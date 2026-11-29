@@ -142,12 +142,17 @@ class TestApplyCapForRespondent:
 
 
 class TestWiringLocations:
-    def test_cap_helper_called_at_three_sites(self):
-        """배선 위치 검증: probs→sample 호출 지점 세 곳에서만 헬퍼를 쓴다."""
+    def test_cap_helper_called_at_four_sites(self):
+        """배선 위치 검증: probs→sample 호출 지점 네 곳에서만 헬퍼를 쓴다.
+
+        4차 ①-B(정치 블록 공동 추출)의 `BlockJointStrategy.generate`가
+        표에서 꺼낸 분포(정당·조건부)에 같은 상한을 걸기 위해 네 번째
+        호출 지점이 생겼다 — 상한 티어·질량 보존 규칙은 그대로 재사용한다.
+        """
         src = inspect.getsource(strategies_mod)
         calls = re.findall(
             r"_apply_cap_for_respondent\(\s*ctx,\s*q,\s*probs", src)
-        assert len(calls) == 3
+        assert len(calls) == 4
 
     def test_no_hardcoded_cap_literal_in_strategies(self):
         """상한값 리터럴이 strategies.py에 직접 들어가면 안 된다."""

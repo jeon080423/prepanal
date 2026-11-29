@@ -27,11 +27,13 @@ from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, IDEOLOGY_SOURCE,
                           INTEREST_LEVELS, JOINT_SOURCE)
 # 진단·표시 헬퍼 (PR 4차 ③의 format_execution_summary). 알파벳 순서를 지켜
 # 다른 PR의 같은 구역 import 삽입과 충돌하지 않게 한다.
-from .diagnostics import format_execution_summary
+from .diagnostics import (format_execution_summary, format_political_block)
 from .persona import (attach_political_axes, load_nemotron_extract,
                       sample_nemotron_personas, sample_persona,
                       sample_political_axes_pair, sample_political_interest)
 from .party_balance import (format_party_balance, summarize_party_balance)
+from .political_block import (detect_political_roles, has_political_cells,
+                              summarize_political_block)
 from .question_types import get_question_type
 from .reserve_cap import summarize_cap_log
 from .strategies import (GenerationContext, get_strategy, select_strategy)
@@ -974,6 +976,18 @@ class GenerationService:
 
 
         # 문항 → 전략 매칭 (전략별 그룹)
+        # 4차 ①-B(정치 블록 공동 추출): 전략의 supports()는 문항 단위로
+        # 불리므로, 실행 전체 정보(정치 역할·응답자 수·셀 정보)를 여기에
+        # 한 번만 실어 준다. 세 필드가 없으면 BlockJointStrategy는
+        # supports()=False로 기존 경로를 쓴다(하위 호환).
+        ctx.political_roles = detect_political_roles(questions)
+        try:
+            ctx.n_resp = int(n)
+        except (TypeError, ValueError):
+            ctx.n_resp = 0
+        ctx.political_cells_ready = has_political_cells(
+            persona_dims, persona_source)
+
         groups: dict[str, list[dict]] = {}
         for q in questions:
             strategy = self._select_strategy(q, ctx)
@@ -1205,6 +1219,13 @@ class GenerationService:
         if _party_balancers:
             self.last_estimation["군소 상한"] = summarize_party_balance(
                 _party_balancers)
+        # 4차 ①-B: 정치 블록 표 계측 (사용/폴백 여부·셀별 정당 분포·블록별
+        # 응답자·블록×견제방향·표 원본). 정치 문항이 없어 전략이 선택되지
+        # 않은 프로젝트(680·일반 조사)는 로그가 없어 키를 넣지 않는다.
+        _block_log = getattr(ctx, "political_block_log", None)
+        if isinstance(_block_log, dict) and _block_log:
+            self.last_estimation["정치 블록 표"] = summarize_political_block(
+                _block_log)
         self.last_execution = _read_execution_info()
 
         self.last_gen_meta = self._build_gen_meta(
@@ -1214,6 +1235,11 @@ class GenerationService:
         if _party_balancers:
             self.last_gen_meta["군소 상한"] = format_party_balance(
                 self.last_estimation.get("군소 상한"))
+        # 4차 ①-B: 정치 블록 표 사용/폴백을 생성 기록에 한 줄로 남긴다
+        # (5단계 metric은 문대리 1~3줄 — format_political_block).
+        if isinstance(_block_log, dict) and _block_log:
+            self.last_gen_meta["정치 블록 표"] = format_political_block(
+                self.last_estimation.get("정치 블록 표"))
         # C2 (T3-4): 정치 관심도 축의 근거 출처를 결과 메타에 남긴다.
         self.last_gen_meta["정치 관심도 근거"] = POLITICAL_INTEREST_SOURCE
         # C3: 교차쿼터 축 부여 결과 (계약 C1의 axes_info). 수동 모드에서는

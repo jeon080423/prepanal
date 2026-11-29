@@ -478,7 +478,12 @@ PROVIDER_SPECS = {
 
 # ----------------------------------------------------------------------------
 
-STRATEGY_ORDER = ["learned", "precision", "conditional", "elicitation", "open_ended"]
+# block_joint(4차 ①-B 정치 블록 공동 추출)는 conditional **앞**에 둔다 — 정당
+# 지지 문항을 앵커 1차 추출로 따로 뽑지 않고 블록 표에서 함께 뽑기 위해서다.
+# 정치 역할이 2개 미만이거나 300명 미만·셀 정보가 없는 프로젝트에서는
+# BlockJointStrategy.supports()가 False라 기존 경로가 그대로 쓰인다.
+STRATEGY_ORDER = ["learned", "precision", "block_joint", "conditional",
+                  "elicitation", "open_ended"]
 
 
 # ----------------------------------------------------------------------------

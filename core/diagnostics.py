@@ -607,6 +607,55 @@ def format_cap_summary(summary: dict | None) -> str:
     return text
 
 
+# ---------------------------------------------------------------------------
+# 정치 블록 표 표시 (4차 ①-B) — 표시 전용 순수 함수
+#
+# services.py가 gen_estimation["정치 블록 표"]에 남긴 요약
+# (core.political_block.summarize_political_block)을 5단계 한 줄로 바꾼다.
+# Streamlit을 import하지 않으므로 단위 테스트에서 그대로 쓸 수 있고,
+# app.py는 이 함수를 metric 한 줄로 호출하기만 하면 된다.
+# 앵커 불일치율 자체는 위 compute_anchor_mismatch가 다시 계산하므로, 이 줄은
+# "표가 쓰였는가"와 "어느 블록이 몇 명이었나"만 보여준다.
+# ---------------------------------------------------------------------------
+def format_political_block(summary: dict | None) -> str:
+    """정치 블록 표 요약 dict → 5단계 표시용 한 줄.
+
+    예(사용): "정치 블록 표 사용(9셀, 시도 1회) · 응답자 300명 · 블록 민주당 "
+             "118/국힘 96/군소정당 21/무당 65"
+    예(폴백): "정치 블록 표 실패 → 기존 경로(conditional)"
+    """
+    summary = summary or {}
+    if not summary.get("사용"):
+        return f"정치 블록 표 {summary.get('상태') or '미적용'}"
+
+    def _num(key, cast):
+        try:
+            return cast(summary.get(key) or 0)
+        except (TypeError, ValueError):
+            return cast(0)
+
+    cells = int(_num("셀 수", int))
+    tries = int(_num("시도", int))
+    n = int(_num("응답자", int))
+    text = "정치 블록 표 사용"
+    if cells:
+        text += f"({cells}셀"
+        text += f", 시도 {tries}회)" if tries else ")"
+    if n:
+        text += f" · 응답자 {n}명"
+    blocks = summary.get("블록별 응답자") or {}
+    if isinstance(blocks, dict) and blocks:
+        parts = [f"{name} {int(cnt)}" for name, cnt in blocks.items()]
+        joined = "/".join(parts)
+        if len(joined) > 70:
+            joined = "/".join(parts[:3]) + "/…"
+        text += f" · 블록 {joined}"
+    fallback = int(_num("셀 없음 폴백", int))
+    if fallback:
+        text += f" · 셀 없음 {fallback}명"
+    return text
+
+
 def compute_anchor_mismatch(df: pd.DataFrame,
                             questions: list[dict]) -> dict | None:
     """앵커 일관성 계측 진입점 (계약 C4).
