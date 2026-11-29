@@ -4,6 +4,17 @@
 
 ## 2026-11-29
 
+- **청소년 모드 배선 — respondent_mode + 2·4·5단계 UI + 청소년 방향 진단 (2026-11-29, 이슈 #16, 브랜치 `pickle/16`)**
+  - 배경: 청소년 모드 코어(#15)는 `persona_source="youth"` 분기만 있고 앱에서 선택할 수 없었다(`PERSONA_SOURCES` 미등록). 이 이슈에서 2단계 쿼터 UI·4단계 `respondent_mode` 전달·5단계 청소년 진단을 배선해 2→5단계로 완주하게 한다. **내부 검증 전용**으로, 결과 화면에 "실제 아동·청소년 응답 아님"을 고지한다.
+  - `PERSONA_SOURCES`에 `youth` 추가(맨 뒤) — 라디오는 키를 저장하므로 기존 프로젝트 선택값은 그대로다. `core/projects.py PROJECT_STATE_KEYS`에 `youth_dims` 추가(구 프로젝트에는 None으로 복원), `init_state`·`_init_blank_project_state`·프로젝트 로드 기본값에 함께 넣었다.
+  - 2단계: `_render_youth_quota_ui()` 신설 — 성별·학교급·지역·가족유형·학업성적·경제수준을 편집(기본값=인구구성 분포), 축별 합계 100% 검증, 초기화 버튼(위젯 세션 값까지 지워 실제로 되돌린다). 학년(학교급 내 조건부)·고교유형(고등학교만)은 자동 배분이라 편집 불가로 안내만 한다. 관심도×성향 교차쿼터 표는 정치 축 기준이라 청소년 모드에서 표시하지 않는다. 고정밀(인터뷰) 모드는 청소년 모드와 함께 쓸 수 없다고 안내.
+  - 4단계: `_generation_inputs()`가 `(persona_source, respondent_mode, persona_dims)`를 확정 — 청소년이면 `respondent_mode="youth"`·축은 `youth_dims`, 그 외는 `"adult"`·`persona_dims`(기존과 동일). 생성 호출과 재개 지문 계산 **양쪽**에 이 값을 쓴다(청소년 축을 바꾸면 재개 지문이 달라져 조용히 섞이지 않는다). 고정밀 체크박스는 청소년 모드에서 비활성화(Nemotron과 같은 방식).
+  - 5단계: 청소년 모드 상단 고지 배너, 성인 앵커(지지정당) 지표 블록 **건너뛰기**(캡션도 성인 전제라 표시하지 않음), 대신 `core/youth_anchor.py`의 방향 진단 표를 보여준다.
+  - 신규 `core/youth_anchor.py`: 방향 규칙 D1~D10 + 개인 수준 P1·P2. 응답을 고치거나 버리지 않고 집단별 비율만 계측한다(성인 앵커와 같은 원칙). Q5는 단조가 아니어서 `초>중, 고>중` 두 쌍으로만 판정. P1·P2는 실측 교차표가 없어 판정선에서 제외하고 표시만 한다. 보기 문구는 문항 원문에서 표식(`매우`·`한 번도 없음`)으로 해석하므로 보기 표기가 바뀌어도 엉뚱한 보기를 세지 않는다(확인 불가로 남는다). 규칙·기대는 **방향(부등호)만** 두고 실측 수치는 저장소에 넣지 않았다.
+  - `core/strategies.py BlockJointStrategy.supports()`에 청소년 제외 가드 1줄 — 셀 정보·정치 역할이 우연히 갖춰져도 정치 블록 공동 추출을 쓰지 않는다(성인 기본값 `"adult"`는 무변경).
+  - 테스트: 신규 `tests/test_youth_anchor.py` 23건 + `tests/test_youth_services.py` 15건 — 규칙별 일치/뒤집힘, Q5 비단조, 소표본 확인 불가, P1·P2 계측 표시, 응답 불변, 보기 해석 / 등록·저장 키·4단계 확정·2단계 완료 판정·쿼터 UI 합계 검증·block_joint youth 가드(성인 대조군)·청소년 생성 컬럼·고지 메타·배치 재개. 전체 스위트 **789 passed + 1 failed** — 실패는 기존 `test_extract_distribution_close_to_original`(`data/extract_metrics.json` 미포함, 베이스에서도 동일 실패). 신규 실패 0.
+  - 미검증: 라이브 반영은 머지·배포 후. 청소년 300명 생성의 MAE·TVD·방향 판정은 #17 판정 도구 몫이다.
+
 - **청소년 모드 코어 — 청소년 축·템플릿 프로필·정치/상한 차단 (2026-11-29, 이슈 #15, 브랜치 `pickle/15`)**
   - 배경: 성인 페르소나(Nemotron은 만 19세 이상만 포함)로는 2024 아동·청소년 인권실태조사 기반 설문을 생성할 수 없다. 설계 문서 `youth-mode-design.md`의 3분할 중 **코어(A1)**만 구현한다. 앱 UI는 이 이슈에서 바꾸지 않는다(`PERSONA_SOURCES`에 youth 미추가 → 라이브에서 선택 불가, 성인 2026-11-20·2026-11-27·2026-10-30 조사 회귀 0).
   - 신규 `core/youth_persona.py`: `sample_youth_personas(dims, n, rng)` / `youth_age_of(학년)` / `youth_persona_to_text(p)` / `youth_profile_columns(dims)` / `default_youth_dims()` / `validate_youth_dims(dims)` / 내부 `_exact_counts(dist, n)`(최대잔여법). 순수 함수 — LLM·IO·전역 상태·정치 축 없음.
