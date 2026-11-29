@@ -1,8 +1,8 @@
-# 금지 토큰 쌍 목록 (갤럽 누설 가드용 denylist)
+# 금지 토큰 쌍 목록 (벤치마크 누설 가드용 denylist)
 #
 # 형식: 한 줄에 한 쌍, "라벨<TAB>수치" (탭 구분).
 # 같은 파일 안에서 두 토큰이 2000자 이내로 함께 나오면 누설로 판정한다
-# (tests/test_gallup_leak_guard.py의 WINDOW_CHARS 참조).
+# (tests/test_brand_leak_guard.py의 WINDOW_CHARS 참조).
 # 수치는 퍼센트 표기와 소수 표기(확률)를 둘 다 둔다.
 #
 # 주의:

@@ -21,7 +21,7 @@ from core.reserve_cap import apply_reserve_cap, summarize_cap_log
 
 
 @pytest.fixture
-def gallup_style_questions():
+def poll_style_questions():
     """보기 라벨만으로 구성한 가짜 문항 (수치 없음)."""
     return [
         {"id": "Q1", "text": "대통령의 직무 수행 평가",
@@ -41,8 +41,8 @@ def gallup_style_questions():
 
 
 class TestThirdAnchorRule:
-    def test_build_anchor_rules_has_three_rules(self, gallup_style_questions):
-        rules = build_anchor_rules(gallup_style_questions)
+    def test_build_anchor_rules_has_three_rules(self, poll_style_questions):
+        rules = build_anchor_rules(poll_style_questions)
         assert len(rules) == 3
         labels = {r.label for r in rules}
         assert labels == {
@@ -51,8 +51,8 @@ class TestThirdAnchorRule:
             "더불어민주당 지지 + 야당 다수 기대",
         }
 
-    def test_democratic_rule_definition(self, gallup_style_questions):
-        rules = build_anchor_rules(gallup_style_questions)
+    def test_democratic_rule_definition(self, poll_style_questions):
+        rules = build_anchor_rules(poll_style_questions)
         rule = next(r for r in rules
                     if r.label == "더불어민주당 지지 + 야당 다수 기대")
         assert rule.anchor_qid == "Q2"
@@ -61,7 +61,7 @@ class TestThirdAnchorRule:
         assert rule.incoherent_values == ("야당 후보가 많이 당선될 것이다",)
         assert rule.severity == "warn"
 
-    def test_compute_anchor_mismatch_rule_count(self, gallup_style_questions):
+    def test_compute_anchor_mismatch_rule_count(self, poll_style_questions):
         rows = (
             [{"Q1": "잘못하고 있다", "Q2": "더불어민주당",
               "Q3": "야당 후보가 많이 당선될 것이다"} for _ in range(2)]
@@ -73,7 +73,7 @@ class TestThirdAnchorRule:
                 "Q3": "여당 후보가 많이 당선될 것이다"} for _ in range(6)]
         )
         summary = compute_anchor_mismatch(pd.DataFrame(rows),
-                                          gallup_style_questions)
+                                          poll_style_questions)
         assert summary is not None
         assert summary["n"] == 10
         assert summary["규칙 수"] == 3

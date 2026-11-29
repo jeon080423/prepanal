@@ -35,7 +35,7 @@ def test_fresh_after_verify_keeps_session_project_when_list_degraded(
         sheets, "재개테스트", state={"questions": ["Q1"]},
         updated_at="2026-11-28 10:00")
     _seed_sheets_project(
-        sheets, "갤럽_684호_비교실험", state={"questions": ["Q9"]},
+        sheets, "기존조사_2026-11-27_비교실험", state={"questions": ["Q9"]},
         updated_at="2026-11-28 09:00")
     hybrid = HybridProjectStore(
         primary_factory=lambda: sheets,

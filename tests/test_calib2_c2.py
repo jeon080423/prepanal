@@ -482,22 +482,22 @@ def test_gen_meta_carries_source(q_holdout, persona_dims_legacy):
 # T4. 외부 벤치마크 수치 부재 (가드 연계 — 중복 작성 금지)
 # ----------------------------------------------------------------------------
 def test_no_leak_via_shared_guard():
-    """T4: work-c의 가드 모듈(test_gallup_leak_guard.py) 스캔 헬퍼를
+    """T4: work-c의 가드 모듈(test_brand_leak_guard.py) 스캔 헬퍼를
     import해 같은 검사를 실행한다. 가드 모듈이 없으면 실패한다
     (조용히 스킵하지 않는다 — fail-closed). 토큰 쌍은
     forbidden_tokens.txt에서 읽는다 (이 파일에 수치를 적지 않는다)."""
     try:
-        from tests.test_gallup_leak_guard import (
+        from tests.test_brand_leak_guard import (
             load_forbidden_pairs, resolve_scan_root, resolve_tokens_path,
             scan_tree)
     except ImportError:
         try:
-            from test_gallup_leak_guard import (
+            from test_brand_leak_guard import (
                 load_forbidden_pairs, resolve_scan_root, resolve_tokens_path,
                 scan_tree)
         except ImportError as exc:
             pytest.fail(
-                "가드 모듈(test_gallup_leak_guard.py)을 찾을 수 없습니다. "
+                "가드 모듈(test_brand_leak_guard.py)을 찾을 수 없습니다. "
                 "가드 파일이 tests/에 함께 있어야 합니다: " + str(exc))
     pairs = load_forbidden_pairs(resolve_tokens_path())
     assert pairs, "금지 토큰 쌍이 비어 있습니다."

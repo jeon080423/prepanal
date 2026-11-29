@@ -90,7 +90,7 @@ def learned():
 
 
 @pytest.fixture
-def gallup_style_questions():
+def poll_style_questions():
     """보기 라벨만으로 구성한 가짜 문항 (수치 없음)."""
     return [
         {"id": "Q1", "text": "대통령의 직무 수행 평가",
@@ -390,8 +390,8 @@ def test_last_estimation_no_cap_key_when_log_empty(mixed_questions, learned):
 # ----------------------------------------------------------------------------
 # (d) 앵커 규칙 빌더 — 가짜 문항에서 규칙 생성 + 불일치율 정확 계산
 # ----------------------------------------------------------------------------
-def test_build_anchor_rules_from_fake_questions(gallup_style_questions):
-    rules = build_anchor_rules(gallup_style_questions)
+def test_build_anchor_rules_from_fake_questions(poll_style_questions):
+    rules = build_anchor_rules(poll_style_questions)
     assert len(rules) == 3
     by_label = {r.label: r for r in rules}
     assert by_label["국민의힘 지지 + 대통령 직무 긍정"].anchor_qid == "Q2"
@@ -412,9 +412,9 @@ def test_build_anchor_rules_from_fake_questions(gallup_style_questions):
         ("야당 후보가 많이 당선될 것이다",)
 
 
-def test_compute_anchor_mismatch_exact_rates(gallup_style_questions):
+def test_compute_anchor_mismatch_exact_rates(poll_style_questions):
     df = pd.DataFrame(_anchor_rows())
-    summary = compute_anchor_mismatch(df, gallup_style_questions)
+    summary = compute_anchor_mismatch(df, poll_style_questions)
     assert summary is not None
     assert summary["n"] == 100
     assert summary["불일치 응답자"] == 35
@@ -426,11 +426,11 @@ def test_compute_anchor_mismatch_exact_rates(gallup_style_questions):
     assert by_rule["국민의힘 지지 + 여당 다수 기대"]["비율"] == pytest.approx(25.0)
 
 
-def test_compute_anchor_mismatch_no_violations(gallup_style_questions):
+def test_compute_anchor_mismatch_no_violations(poll_style_questions):
     rows = [{"Q1": "잘못하고 있다", "Q2": "더불어민주당",
              "Q3": "여당 후보가 많이 당선될 것이다"} for _ in range(10)]
     summary = compute_anchor_mismatch(pd.DataFrame(rows),
-                                      gallup_style_questions)
+                                      poll_style_questions)
     assert summary is not None
     assert summary["불일치 응답자"] == 0
     assert summary["불일치율"] == pytest.approx(0.0)
@@ -457,9 +457,9 @@ def test_compute_anchor_mismatch_none_without_anchor():
 # ----------------------------------------------------------------------------
 # (f) diagnose()가 앵커 finding을 내보냄
 # ----------------------------------------------------------------------------
-def test_diagnose_emits_anchor_finding(gallup_style_questions):
+def test_diagnose_emits_anchor_finding(poll_style_questions):
     df = pd.DataFrame(_anchor_rows())
-    findings = diagnose(df, gallup_style_questions)
+    findings = diagnose(df, poll_style_questions)
     anchor = [f for f in findings if f["문항"] == "(앵커 일관성)"]
     assert len(anchor) == 1
     assert anchor[0]["심각도"] == "참고"
@@ -469,13 +469,13 @@ def test_diagnose_emits_anchor_finding(gallup_style_questions):
 
 
 def test_diagnose_anchor_finding_at_zero_violations(
-        gallup_style_questions):
+        poll_style_questions):
     # 팀장 결정: 규칙이 있으면 불일치 0건이어도 계측 기록용 finding을
     # 내보낸다 (심각도 "info"). 엑셀 리포트에 계측 자체가 보여야
     # "측정 안 됨"과 구분된다.
     rows = [{"Q1": "잘못하고 있다", "Q2": "더불어민주당",
              "Q3": "여당 후보가 많이 당선될 것이다"} for _ in range(10)]
-    findings = diagnose(pd.DataFrame(rows), gallup_style_questions)
+    findings = diagnose(pd.DataFrame(rows), poll_style_questions)
     anchor = [f for f in findings if f["문항"] == "(앵커 일관성)"]
     assert len(anchor) == 1
     assert anchor[0]["심각도"] == "info"

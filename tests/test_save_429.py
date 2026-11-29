@@ -3,7 +3,7 @@
 재현 시나리오(피주임 검증 보고 [554]):
   4단계에서 `저장` 클릭 → Google Sheets 429(Read requests per minute)
   → "프로젝트가 없습니다"로 프로젝트 연결이 끊기고, 세션에 다른
-  프로젝트(갤럽_684호_비교실험) 데이터가 로드됨. 그 상태에서 저장하면
+  프로젝트(기존조사_2026-11-27_비교실험) 데이터가 로드됨. 그 상태에서 저장하면
   다른 프로젝트를 덮어쓸 수 있다.
 
 실제 Sheets에는 접속하지 않는다. Sheets 백엔드는 429를 흉내 내는
@@ -163,7 +163,7 @@ def _no_retry_sleep(monkeypatch):
 @pytest.fixture
 def sheets():
     fake = FlakySheetsStore()
-    pid = fake.create_project("갤럽_684호_비교실험")
+    pid = fake.create_project("기존조사_2026-11-27_비교실험")
     fake.save_project(pid, {"questions": ["Q1"], "provider": "gemini"})
     return fake
 
