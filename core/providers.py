@@ -1323,6 +1323,12 @@ def generate(provider_id: str, prompt: str, model: str | None = None,
 
         # 다른 provider로 폴백
 
+        # 실패한 provider의 관찰값을 먼저 LAST_CALL_INFO에 남긴다 — 그래야
+
+        # 성공한 provider 정보로 덮어써도 사유를 보존할 수 있다.
+
+        _update_last_call_info(provider)
+
         prior_reason = copy.deepcopy(LAST_CALL_INFO.get("fallback_reason"))
 
         prior_attempts = copy.deepcopy(LAST_CALL_INFO.get("attempts") or [])

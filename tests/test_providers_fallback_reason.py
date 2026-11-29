@@ -599,3 +599,51 @@ def test_last_gen_meta_execution_line_without_key_fallback(monkeypatch):
     }
     meta = _simple_run_meta(monkeypatch, execution)
     assert "실패(400 INVALID_ARGUMENT)" in meta.get("실행", "")
+
+
+# ---------------------------------------------------------------------------
+# 10. provider 간 폴백 — 요청 provider의 사유를 보존한다
+# ---------------------------------------------------------------------------
+class _StubProvider(providers_mod.AIProvider):
+    """요청 provider 실패 → 다른 provider 성공 경로 검증용 스텁."""
+
+    def __init__(self, pid, behaviour):
+        super().__init__(provider_id=pid, label=pid, default_model="m",
+                         fallback_model="", cli="", secret_name="", models=[])
+        self._behaviour = behaviour
+
+    def _call_rest(self, api_key, prompt, model, timeout, temperature=0.7):
+        raise NotImplementedError  # generate()를 직접 오버라이드한다
+
+    def generate(self, prompt, model=None, timeout=180, temperature=0.7):
+        self._reset_call_observation()
+        self._last_requested_model = model or self.default_model
+        if self._behaviour == "fail":
+            err = ProviderCallError(
+                "Gemini API 오류 (HTTP 429): quota", status=429,
+                code="RESOURCE_EXHAUSTED", short="quota exceeded")
+            self._record_attempt(self._last_requested_model, 0, err)
+            raise err
+        self.last_used_model = "backup-model"
+        return "backup ok"
+
+
+def test_cross_provider_fallback_keeps_requested_reason(monkeypatch):
+    reset_last_call_info()
+    first = _StubProvider("stub-first", "fail")
+    second = _StubProvider("stub-second", "ok")
+    monkeypatch.setattr(providers_mod, "PROVIDER_REGISTRY",
+                        {"stub-first": first, "stub-second": second})
+    monkeypatch.setattr(providers_mod, "get_provider",
+                        lambda pid: providers_mod.PROVIDER_REGISTRY[pid])
+
+    out = providers_mod.generate("stub-first", "P", "gemma-3-12b-it")
+    assert out == "backup ok"
+
+    info = get_last_call_info()
+    # 성공한 provider 정보로 덮이더라도, 왜 폴백했는지는 남아야 한다.
+    assert info["fallback_reason"]["kind"] == "quota"
+    assert info["fallback_reason"]["requested_model"] == "gemma-3-12b-it"
+    assert info["attempts"][0]["model"] == "gemma-3-12b-it"
+    assert info["used_model"] == "backup-model"
+    reset_last_call_info()
