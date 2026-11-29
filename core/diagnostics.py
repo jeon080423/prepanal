@@ -45,9 +45,11 @@ CROSS_QUOTA_CELL_COUNT_THRESHOLD = 10
 # 앵커 계측용 마커 (보기 라벨 텍스트만 쓴다 — 수치는 쓰지 않는다).
 # 앵커 문항 = 보기 목록에 "지지하는 정당 없다"를 포함하는 단수 선택 문항
 # (정당 지지 문항). 대상 문항 = 문항 텍스트에 "직무" 또는 "총선"/"선거"를
-# 포함하는 문항.
+# 포함하는 문항. 규칙 3개(국힘 2 + 민주 1) — 3번째 "민주 지지 + 야당 다수
+# 기대"는 cap-scope-fix 표시 3건 (a)로 추가 (계측·표시만, 생성은 그대로).
 _ANCHOR_RESERVE_MARKER = "지지하는 정당 없다"
 _ANCHOR_PARTY_VALUE_MARKER = "국민의힘"
+_ANCHOR_DEMOCRATIC_MARKER = "더불어민주당"
 _JOB_APPROVAL_MARKER = "잘하고 있다"
 _ELECTION_MAJORITY_MARKERS = ("많이", "다수", "당선", "승리")
 
@@ -493,6 +495,9 @@ def build_anchor_rules(questions: list[dict]) -> list:
         대상 보기에 "잘하고 있다"를 포함한 보기
       - 국힘 지지 + 여당 다수 기대: 앵커값에 정당명을 포함한 보기,
         대상 보기에 "여당"과 다수 기대 표현을 함께 포함한 보기
+      - 민주 지지 + 야당 다수 기대: 앵커값에 "더불어민주당"을 포함한 보기,
+        대상 보기에 "야당"과 다수 기대 표현을 함께 포함한 보기
+        (cap-scope-fix 표시 3건 (a) — 계측·표시만 바꾸고 생성은 그대로)
     앵커 문항이 없으면 빈 목록을 반환한다.
     anchor_consistency.build_rules의 규칙 spec 형태를 그대로 쓴다.
     """
@@ -510,9 +515,12 @@ def build_anchor_rules(questions: list[dict]) -> list:
     specs: list[dict] = []
     for anchor in anchors:
         anchor_qid = str(anchor.get("id", ""))
-        anchor_values = [o for o in (str(v) for v in anchor.get("options") or [])
+        anchor_options = [str(v) for v in anchor.get("options") or []]
+        anchor_values = [o for o in anchor_options
                          if _ANCHOR_PARTY_VALUE_MARKER in o]
-        if not anchor_qid or not anchor_values:
+        democratic_values = [o for o in anchor_options
+                             if _ANCHOR_DEMOCRATIC_MARKER in o]
+        if not anchor_qid or (not anchor_values and not democratic_values):
             continue
         for q in (questions or []):
             if not isinstance(q, dict):
@@ -525,7 +533,7 @@ def build_anchor_rules(questions: list[dict]) -> list:
             if "직무" in text:
                 incoherent = [o for o in options
                               if _JOB_APPROVAL_MARKER in o]
-                if incoherent:
+                if anchor_values and incoherent:
                     specs.append({
                         "anchor_qid": anchor_qid,
                         "anchor_values": anchor_values,
@@ -539,7 +547,7 @@ def build_anchor_rules(questions: list[dict]) -> list:
                     o for o in options
                     if "여당" in o and any(
                         m in o for m in _ELECTION_MAJORITY_MARKERS)]
-                if incoherent:
+                if anchor_values and incoherent:
                     specs.append({
                         "anchor_qid": anchor_qid,
                         "anchor_values": anchor_values,
@@ -548,7 +556,50 @@ def build_anchor_rules(questions: list[dict]) -> list:
                         "label": "국민의힘 지지 + 여당 다수 기대",
                         "severity": "warn",
                     })
+                incoherent_opp = [
+                    o for o in options
+                    if "야당" in o and any(
+                        m in o for m in _ELECTION_MAJORITY_MARKERS)]
+                if democratic_values and incoherent_opp:
+                    specs.append({
+                        "anchor_qid": anchor_qid,
+                        "anchor_values": democratic_values,
+                        "target_qid": target_qid,
+                        "incoherent_values": incoherent_opp,
+                        "label": "더불어민주당 지지 + 야당 다수 기대",
+                        "severity": "warn",
+                    })
     return build_rules(specs)
+
+
+def format_cap_summary(summary: dict | None) -> str:
+    """상한 적용 요약 dict → 5단계 표시용 한 줄 문자열 (표시 전용 순수 함수).
+
+    core/reserve_cap.summarize_cap_log의 반환 dict를 받는다. Streamlit을
+    import하지 않으므로 단위 테스트에서 그대로 쓸 수 있다. 키가 빠져
+    있으면 0으로 본다. 예: "상한 적용 1건(50.0%) · 이동 질량 0.100 ·
+    평균 유보 0.200 → 0.150". (cap-scope-fix 표시 3건 (b))
+    """
+    summary = summary or {}
+    def _num(key: str, cast) -> float:
+        try:
+            return cast(summary.get(key) or 0)
+        except (TypeError, ValueError):
+            return cast(0)
+    count = int(_num("상한 적용 건수", int))
+    ratio = _num("상한 적용 비율", float)
+    moved = _num("이동 질량 합계", float)
+    before = _num("평균 유보(적용 전)", float)
+    after = _num("평균 유보(적용 후)", float)
+    # PR #5의 summarize_cap_log 키 (cap-scope-fix C안의 "상한 제외 건수"는
+    # PR #5로 대체되어 폐기 — 이 함수는 PR #5 키만 읽는다).
+    exempt = int(_num("실질 비의견 제외 건수", int))
+    text = (f"상한 적용 {count}건({ratio * 100:.1f}%) · "
+            f"이동 질량 {moved:.3f} · "
+            f"평균 유보 {before:.3f} → {after:.3f}")
+    if exempt > 0:
+        text += f" · 실질 비의견 제외 {exempt}건"
+    return text
 
 
 def compute_anchor_mismatch(df: pd.DataFrame,
@@ -560,13 +611,17 @@ def compute_anchor_mismatch(df: pd.DataFrame,
     앵커 문항이 없어 규칙이 비면 None을 반환한다 (계측 없음, finding
     없음). 규칙이 있으면 응답을 건드리지 않고 요약 dict만 반환한다:
     {"n", "규칙별": [{"규칙", "건수", "비율"}], "불일치 응답자",
-     "불일치율", "규칙당 평균 걸림"}.
+     "불일치율", "규칙당 평균 걸림", "규칙 수"}.
+    "규칙 수"는 5단계 표시용이다 (cap-scope-fix 표시 3건 (c) —
+    몇 개 규칙으로 계산한 값인지 캡션에 보여준다).
     """
     rules = build_anchor_rules(questions)
     if not rules:
         return None
     if df is None or df.empty:
-        return violation_summary([], rules)
+        summary = violation_summary([], rules)
+        summary["규칙 수"] = len(rules)
+        return summary
     needed = sorted({r.anchor_qid for r in rules}
                     | {r.target_qid for r in rules})
     rows: list[dict] = []
@@ -577,7 +632,9 @@ def compute_anchor_mismatch(df: pd.DataFrame,
                 val = row[qid]
                 answers[qid] = "" if pd.isna(val) else str(val)
         rows.append(answers)
-    return violation_summary(rows, rules)
+    summary = violation_summary(rows, rules)
+    summary["규칙 수"] = len(rules)
+    return summary
 
 
 def findings_to_dataframe(findings: list[dict]) -> pd.DataFrame:

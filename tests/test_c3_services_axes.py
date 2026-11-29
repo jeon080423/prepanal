@@ -112,7 +112,8 @@ def gallup_style_questions():
 def _anchor_rows():
     """100행 합성 응답 — 규칙별 건수를 정확히 알 수 있게 구성한다.
     규칙1(직무) 15건, 규칙2(총선) 25건, 양쪽 모두 5건,
-    불일치 응답자 35건."""
+    불일치 응답자 35건.
+    65행은 3규칙 하에서도 불일치 없음(민주+여당 다수)."""
     rows = []
     for _ in range(10):  # 규칙1만
         rows.append({"Q1": "잘하고 있다", "Q2": "국민의힘",
@@ -125,7 +126,7 @@ def _anchor_rows():
                      "Q3": "여당 후보가 많이 당선될 것이다"})
     for _ in range(65):  # 불일치 없음
         rows.append({"Q1": "잘못하고 있다", "Q2": "더불어민주당",
-                     "Q3": "야당 후보가 많이 당선될 것이다"})
+                     "Q3": "여당 후보가 많이 당선될 것이다"})
     return rows
 
 
@@ -391,7 +392,7 @@ def test_last_estimation_no_cap_key_when_log_empty(mixed_questions, learned):
 # ----------------------------------------------------------------------------
 def test_build_anchor_rules_from_fake_questions(gallup_style_questions):
     rules = build_anchor_rules(gallup_style_questions)
-    assert len(rules) == 2
+    assert len(rules) == 3
     by_label = {r.label: r for r in rules}
     assert by_label["국민의힘 지지 + 대통령 직무 긍정"].anchor_qid == "Q2"
     assert by_label["국민의힘 지지 + 대통령 직무 긍정"].target_qid == "Q1"
@@ -403,6 +404,12 @@ def test_build_anchor_rules_from_fake_questions(gallup_style_questions):
     assert by_label["국민의힘 지지 + 여당 다수 기대"].target_qid == "Q3"
     assert by_label["국민의힘 지지 + 여당 다수 기대"].incoherent_values == \
         ("여당 후보가 많이 당선될 것이다",)
+    assert by_label["더불어민주당 지지 + 야당 다수 기대"].anchor_qid == "Q2"
+    assert by_label["더불어민주당 지지 + 야당 다수 기대"].target_qid == "Q3"
+    assert by_label["더불어민주당 지지 + 야당 다수 기대"].anchor_values == \
+        ("더불어민주당",)
+    assert by_label["더불어민주당 지지 + 야당 다수 기대"].incoherent_values == \
+        ("야당 후보가 많이 당선될 것이다",)
 
 
 def test_compute_anchor_mismatch_exact_rates(gallup_style_questions):
@@ -421,7 +428,7 @@ def test_compute_anchor_mismatch_exact_rates(gallup_style_questions):
 
 def test_compute_anchor_mismatch_no_violations(gallup_style_questions):
     rows = [{"Q1": "잘못하고 있다", "Q2": "더불어민주당",
-             "Q3": "야당 후보가 많이 당선될 것이다"} for _ in range(10)]
+             "Q3": "여당 후보가 많이 당선될 것이다"} for _ in range(10)]
     summary = compute_anchor_mismatch(pd.DataFrame(rows),
                                       gallup_style_questions)
     assert summary is not None
@@ -467,7 +474,7 @@ def test_diagnose_anchor_finding_at_zero_violations(
     # 내보낸다 (심각도 "info"). 엑셀 리포트에 계측 자체가 보여야
     # "측정 안 됨"과 구분된다.
     rows = [{"Q1": "잘못하고 있다", "Q2": "더불어민주당",
-             "Q3": "야당 후보가 많이 당선될 것이다"} for _ in range(10)]
+             "Q3": "여당 후보가 많이 당선될 것이다"} for _ in range(10)]
     findings = diagnose(pd.DataFrame(rows), gallup_style_questions)
     anchor = [f for f in findings if f["문항"] == "(앵커 일관성)"]
     assert len(anchor) == 1

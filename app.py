@@ -3224,7 +3224,8 @@ def step5():
 
     # 진단 findings를 먼저 계산한다 — 최상단 KPI(진단 경고 건수)가 쓰므로
     # 미리보기보다 앞에서 한 번만 계산하고 아래에서 재사용한다.
-    from core.diagnostics import diagnose, reference_distribution_from_records
+    from core.diagnostics import (diagnose, format_cap_summary,
+                                  reference_distribution_from_records)
     panel_ref = None
     if store.get("persona_source") == "nemotron":
         try:
@@ -3243,7 +3244,11 @@ def step5():
     # (getattr 방어 — 함수가 없어도 5단계 표시가 깨지지 않는다).
     # diagnose()의 findings 표시는 범용 루프(아래 파일럿 진단 리포트)라
     # 앵커 finding이 생기면 자동으로 표시된다.
+    # cap-scope-fix 표시 3건 (c): 불일치율과 함께 "앵커 규칙 수"도
+    # gen_estimation에 저장한다. 구버전 gen_estimation에는 규칙 수가
+    # 없어 None이면 개수 표시 없이 비율만 표시한다 (하위 호환).
     _anchor_rate = (store.get("gen_estimation") or {}).get("앵커 불일치율")
+    _anchor_rule_count = (store.get("gen_estimation") or {}).get("앵커 규칙 수")
     if _anchor_rate is None:
         try:
             from core import diagnostics as _diagnostics_mod
@@ -3255,8 +3260,11 @@ def step5():
                 if (isinstance(_anchor_result, dict)
                         and _anchor_result.get("불일치율") is not None):
                     _anchor_rate = _anchor_result["불일치율"]
+                    _anchor_rule_count = _anchor_result.get("규칙 수")
                     _gen_est = dict(store.get("gen_estimation") or {})
                     _gen_est["앵커 불일치율"] = _anchor_rate
+                    if _anchor_rule_count is not None:
+                        _gen_est["앵커 규칙 수"] = _anchor_rule_count
                     store.set("gen_estimation", _gen_est)
         except Exception:
             _anchor_rate = None
@@ -3266,12 +3274,37 @@ def step5():
 
     # 앵커 불일치율이 있으면 최소 표시 (gen_estimation에는 위에서 합쳐짐).
     # 값이 없으면(계측 함수 미구현·규칙 없음) 표시하지 않는다.
+    # 규칙 수가 있으면 캡션에 "(N개 규칙 기준)"을 붙인다.
     if _anchor_rate is not None:
         try:
             st.metric("앵커 불일치율", f"{float(_anchor_rate):.1f}%")
-            st.caption(
+            _anchor_caption = (
                 "앵커(지지정당) 답변과 다른 정치 문항 답이 어긋난 응답자 비율"
                 "(계측만 — 판정 기준 없음)."
+            )
+            if _anchor_rule_count is not None:
+                try:
+                    _anchor_caption = (
+                        "앵커(지지정당) 답변과 다른 정치 문항 답이 어긋난 "
+                        f"응답자 비율({int(_anchor_rule_count)}개 규칙 기준). "
+                        "계측만 — 판정 기준 없음."
+                    )
+                except (TypeError, ValueError):
+                    pass
+            st.caption(_anchor_caption)
+        except (TypeError, ValueError):
+            pass
+
+    # C3 상한 적용 표시 (cap-scope-fix 표시 3건 (b)): services.py가
+    # gen_estimation에 저장한 "상한 적용" 요약을 표시한다. 값이 없으면
+    # (상한 평가가 없는 생성) 표시하지 않는다.
+    _cap_summary = (store.get("gen_estimation") or {}).get("상한 적용")
+    if isinstance(_cap_summary, dict) and _cap_summary:
+        try:
+            st.metric("유보 상한 적용", format_cap_summary(_cap_summary))
+            st.caption(
+                "유보 확률 상한이 걸린 평가 건수와 이동한 질량 합계"
+                "(계측만 — 생성 결과는 바꾸지 않는다)."
             )
         except (TypeError, ValueError):
             pass
