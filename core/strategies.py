@@ -27,6 +27,8 @@ from typing import Callable
 
 from config import STRATEGY_ORDER
 from . import providers as providers_mod
+from .party_balance import (MINOR_PARTY_CAP, PartyBalanceTracker,
+                            is_party_question)
 from .persona import build_persona_texts, persona_to_text
 from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
 from .reserve_cap import apply_reserve_cap, cap_for_level
@@ -180,6 +182,65 @@ def _interest_level(persona: dict | None) -> str | None:
         if val:
             return str(val)
     return None
+
+
+def _ideology_level(persona: dict | None) -> str | None:
+    """응답자 레코드에서 정치 성향 수준을 읽는다.
+
+    우선순위: "political_ideology" 키 > "정치 성향" 키
+    (_interest_level과 같은 우선순위). 둘 다 없으면 None.
+    """
+    if not isinstance(persona, dict):
+        return None
+    for key in ("political_ideology", "정치 성향"):
+        val = persona.get(key)
+        if val:
+            return str(val)
+    return None
+
+
+def _party_cell(persona: dict | None):
+    """군소정당 상한의 셀 키 = (정치 관심도, 정치 성향).
+
+    둘 중 하나가 없으면 셀 정보가 없는 것으로 보고 None 하나로 묶는다
+    (수동 페르소나 프로젝트 호환 — 전 응답자가 한 셀이 된다).
+    """
+    interest = _interest_level(persona)
+    ideology = _ideology_level(persona)
+    if interest and ideology:
+        return (interest, ideology)
+    return None
+
+
+def _apply_party_balance(ctx: GenerationContext, q: dict, probs: dict,
+                         persona: dict | None):
+    """정당 지지 문항의 셀 단위 군소정당 상한 배선 (4차 ①-A).
+
+    - 정당 지지 문항이 아니면 아무것도 하지 않는다 ((probs, None)).
+    - 문항별 트래커를 ctx.party_balancers[qid]에 두고 셀 누적을 이어간다
+      (배치는 5명 단위라 호출 사이에 누적이 유지되어야 셀 상한이 된다).
+    - probs 원본은 수정하지 않는다 (트래커가 새 dict 반환).
+    - 학습된 분포로 샘플링하는 경로는 LLM 추정이 없어 보정 대상이 아니다
+      (이 함수를 부르지 않는다).
+    """
+    if not is_party_question(q):
+        return probs, None
+    qtype = get_question_type(q["type"])
+    balancers = getattr(ctx, "party_balancers", None)
+    if balancers is None:
+        balancers = ctx.party_balancers = {}
+    qid = q.get("id")
+    tracker = balancers.get(qid)
+    if tracker is None:
+        tracker = PartyBalanceTracker(options=qtype.options_for(q),
+                                      cap=MINOR_PARTY_CAP)
+        balancers[qid] = tracker
+    out, info = tracker.apply(probs, _party_cell(persona))
+    log = getattr(ctx, "party_balance_log", None)
+    if log is None:
+        log = ctx.party_balance_log = []
+    log.append(info)
+    return out, info
 
 
 def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
@@ -369,6 +430,9 @@ class DistributionElicitationStrategy(GenerationStrategy):
                 # 없으며, est_row에는 상한 적용 후의 유효 분포를 남긴다.
                 probs, _cap_info = _apply_cap_for_respondent(
                     ctx, q, probs, _interest_level(personas[i]))
+                # 4차 ①-A: 정당 지지 문항이면 셀 단위 군소정당 상한을 이어서 건다.
+                probs, _pb_info = _apply_party_balance(
+                    ctx, q, probs, personas[i])
                 est_row[q["id"]] = probs
                 unm_row[q["id"]] = unmatched
                 ans[q["id"]] = qtype.sample_from_elicited(q, probs, rng)
@@ -497,6 +561,9 @@ class ConditionalElicitationStrategy(DistributionElicitationStrategy):
                     # C3 유보 상한: "낮음" 응답자에게만 적용한다.
                     probs, _cap_info = _apply_cap_for_respondent(
                         ctx, q, probs, _interest_level(personas[i]))
+                    # 4차 ①-A: 정당 지지 문항이면 셀 단위 군소정당 상한.
+                    probs, _pb_info = _apply_party_balance(
+                        ctx, q, probs, personas[i])
                     est_row[q["id"]] = probs
                     unm_row[q["id"]] = unmatched
                     out[i][q["id"]] = qtype.sample_from_elicited(q, probs, rng)
@@ -538,6 +605,9 @@ class ConditionalElicitationStrategy(DistributionElicitationStrategy):
                                and i < len(personas) else None)
                     probs, _cap_info = _apply_cap_for_respondent(
                         ctx, q, probs, _interest_level(persona))
+                    # 4차 ①-A: 정당 지지 문항이면 셀 단위 군소정당 상한.
+                    probs, _pb_info = _apply_party_balance(
+                        ctx, q, probs, persona)
                     est_row[q["id"]] = probs
                     unm_row[q["id"]] = unmatched
                     out[i][q["id"]] = qtype.sample_from_elicited(q, probs, rng)
