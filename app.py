@@ -204,7 +204,7 @@ export_service = ExportService()
 
 st.set_page_config(
     page_title=APP_TITLE,
-    page_icon="",
+    page_icon=str(Path(__file__).parent / "assets" / "favicon.png"),
     layout="wide",
     initial_sidebar_state="collapsed",  # 사이드바 제거됨 — 기본 접힘
 )
