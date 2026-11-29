@@ -52,6 +52,13 @@ _RETRYABLE_ERROR_MARKERS = (
     "429", "503", "404", "timed out", "timeout",
     "no longer available",
     "max_tokens", "empty response", "truncated",
+    # 모델 역량 400: 요청에 그 모델이 지원하지 않는 필드(thinkingConfig·
+    # systemInstruction 등)가 실려 400 INVALID_ARGUMENT가 난 경우다.
+    # 같은 요청을 다시 보내는 것은 무의미하지만 다음 모델·provider로
+    # 넘기면 살 수 있으므로 폴백 대상으로 둔다 (Gemma 계열에서 실제 발생).
+    "developer instruction is not enabled",
+    "thinking budget is not supported",
+    "thinking is not supported",
 )
 
 
@@ -438,26 +445,55 @@ class GeminiProvider(AIProvider):
     # 분포 JSON 출력 여유분. thinking 포함 출력 상한.
     GEMINI_MAX_OUTPUT_TOKENS = 8192
 
+    @staticmethod
+    def _is_gemma(model: str) -> bool:
+        """Gemma 계열 모델인지 (대소문자·'google/'·'models/' 접두 무시).
+
+        Gemma는 Gemini 3.x와 역량이 다르다. thinking 모드가 없어
+        thinkingConfig를 보내면 400 INVALID_ARGUMENT("Thinking budget is not
+        supported for this model")가 나고, Gemma 3는 systemInstruction도
+        받지 않는다("Developer instruction is not enabled for models/gemma-…").
+        400은 폴백 사유가 아니어서, 필드를 그대로 보내면 요청이 그대로 죽는다.
+        출처: gemma.ai/docs/core/prompt-structure, vercel/ai #6854, agno #3505
+        """
+        name = (model or "").strip().lower()
+        if "/" in name:
+            name = name.rsplit("/", 1)[-1]
+        return name.startswith("gemma")
+
+    def _build_body(self, prompt: str, model: str, temperature: float,
+                    system_instruction: str = "") -> dict:
+        """generateContent 요청 본문을 모델 역량에 맞춰 만든다.
+
+        system_instruction은 현재 호출부가 넘기지 않는다(지시문은 프롬프트
+        안에 있다). 나중에 시스템 지시를 분리해 쓰더라도 Gemma에서 400이
+        나지 않도록 병합 규칙을 여기에 고정해 둔다 — Gemma 3는 시스템 턴이
+        없으므로 첫 user 턴 앞머리에 합쳐 넣는다(공식 권장 방식).
+        """
+        gen_cfg: dict = {
+            "temperature": temperature,
+            "maxOutputTokens": self.GEMINI_MAX_OUTPUT_TOKENS,
+        }
+        body: dict = {}
+        if self._is_gemma(model):
+            text = prompt
+            if system_instruction:
+                text = f"{system_instruction}\n\n{prompt}"
+            body["contents"] = [{"parts": [{"text": text}]}]
+        else:
+            gen_cfg["thinkingConfig"] = {"thinkingLevel": self.GEMINI_THINKING_LEVEL}
+            body["contents"] = [{"parts": [{"text": prompt}]}]
+            if system_instruction:
+                body["systemInstruction"] = {"parts": [{"text": system_instruction}]}
+        body["generationConfig"] = gen_cfg
+        return body
+
     def _call_rest(self, api_key: str, prompt: str, model: str,
                    timeout: int = 180, temperature: float = 0.7) -> str:
 
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 
-        body = json.dumps({
-
-            "contents": [{"parts": [{"text": prompt}]}],
-
-            "generationConfig": {
-
-                "temperature": temperature,
-
-                "maxOutputTokens": self.GEMINI_MAX_OUTPUT_TOKENS,
-
-                "thinkingConfig": {"thinkingLevel": self.GEMINI_THINKING_LEVEL},
-
-            },
-
-        }).encode("utf-8")
+        body = json.dumps(self._build_body(prompt, model, temperature)).encode("utf-8")
 
         req = urllib.request.Request(
 

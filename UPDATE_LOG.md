@@ -2,6 +2,16 @@
 
 이 파일은 PrePanel(가상응답자 스튜디오)의 모든 업데이트를 날짜순으로 남기는 기록이다. 코드 변경·문서 작성·결정 사항을 빠짐없이 적는다. 최신 항목이 위에 온다.
 
+## 2026-11-29
+
+- **Gemma 3 12B(`gemma-3-12b-it`) 연동 (2026-11-29, 이슈 #6, 브랜치 `pickle/6`)**
+  - 배경: 이사님 지시로 Google AI Studio API의 Gemma 3 12B를 PrePanel에서 선택해 쓸 수 있게 한다. 기존 `GeminiProvider._call_rest()`는 모델과 무관하게 `thinkingConfig {"thinkingLevel": "LOW"}`를 보냈는데, Gemma는 thinking 모드가 없어 이 필드에 **400 INVALID_ARGUMENT**("Thinking budget is not supported for this model")가 난다. 400은 폴백 마커에 없어 모델·provider 전환도 없이 실행이 끊겼다. `config.py` 모델 목록에도 Gemma가 없어 UI 선택지에 뜨지 않았다.
+  - 사양 확인(2026-11-29): 모델 ID `gemma-3-12b-it`, 무료 티어 **30 RPM / 15,000 TPM / 14,400 RPD**(Gemma 3 계열 공통, 등급과 무관하게 동일), 입력 128K·출력은 입력을 뺀 나머지(현재 `GEMINI_MAX_OUTPUT_TOKENS=8192`는 한도 안). `systemInstruction` 미지원 — 보내면 400 "Developer instruction is not enabled for models/gemma-…"이라 시스템 지시는 첫 **user** 턴 앞머리에 합쳐야 한다. 폐기 공지 없음(Gemma 4가 최신이나 Gemma 3 엔드포인트 유지). 출처: Gemma 3 모델 카드, Gemini API rate limits/thinking/deprecations 문서, vercel/ai #6854·agno #3505·google/adk 구현 이력.
+  - 변경: ① `config.py` gemini 모델 목록 **맨 뒤**에 `gemma-3-12b-it` 추가(라벨·설명·출처). 기본 모델은 `gemini-3.5-flash-lite` 그대로 — Gemma는 선택·최후 폴백용. ② `core/providers.py` `GeminiProvider._build_body()` 신설: `gemma`(대소문자·`google/`·`models/` 접두 무시)면 `thinkingConfig` 제외, 시스템 지시는 첫 user 턴에 병합, 그 외 Gemini 3.x는 기존과 동일(`thinkingLevel: LOW`·`systemInstruction` 별도 필드). ③ `_RETRYABLE_ERROR_MARKERS`에 모델 역량 400 문구 3종 추가 → 필드가 남아 400이 나도 다음 모델·provider로 폴백해 실행을 살린다.
+  - 범위: `core/providers.py`·`config.py`·신규 테스트만. `core/strategies.py`·`app.py`·`core/services.py`는 무수정(모델 추가는 `step4()`가 `prov.models`를 그대로 읽으므로 목록 추가만으로 노출됨). 이슈 #3·#4(`pickle/3`·`pickle/4`)와 분리.
+  - 테스트: `tests/test_providers_gemma.py` 신규 26건(본문 필드·시스템 병합·실제 전송 본문 캡처·역량 400 폴백·config/레지스트리 기본값 불변). 전체 스위트 **369 passed + 1 failed**(기존 실패 `test_extract_distribution_close_to_original` — `data/extract_metrics.json` 미포함, 베이스 `main`과 동일). `py_compile` 통과.
+  - 미검증: 실제 API 스모크 호출은 로컬에 `GEMINI_API_KEY`가 없어(Streamlit Cloud secrets에만 있음) 미실행 — 배포 후 4단계에서 Gemma 선택 1회 확인 필요.
+
 ## 2026-11-28
 
 - **묶음 수정: 파싱 재시도·Gemini thinking·조건부 연동·저장소 플립·배치 재개·키 라운드로빈 (2026-11-28)**
