@@ -25,7 +25,8 @@ from config import (AGE_BANDS, APP_TITLE, DEFAULT_PERSONA, DISCLAIMER,
                     NEMOTRON_EXTRACT_RELEASE_DATE, NEMOTRON_EXTRACT_SIZE,
                     NEMOTRON_EXTRACT_VERSION, NEMOTRON_FACETS,
                     NEMOTRON_FACET_LABELS, NEMOTRON_PROVINCES, PERSONA_SOURCES,
-                    PROVIDER_SPECS, REGION_MAP, SAMPLE_XLSX_PATH)
+                    PROVIDER_SPECS, REGION_MAP, SAMPLE_XLSX_PATH,
+                    YOUTH_SOURCE_NOTE)
 # ----------------------------------------------------------------------------
 # 시간 기준: 앱에서 만드는 모든 시각은 KST (B-2)
 # Streamlit Cloud 서버는 UTC라 datetime.now()를 그대로 쓰면 저장 시각이
@@ -190,6 +191,8 @@ from core import (QUESTION_TYPE_REGISTRY, PROVIDER_REGISTRY, ExportService, Gene
                   load_nemotron_extract, nemotron_default_quotas)
 from core.diagnostics import format_fallback_warning, model_switched
 from core.party_balance import format_party_balance
+from core.youth_anchor import format_youth_direction, youth_direction_report
+from core.youth_persona import default_youth_dims, validate_youth_dims
 
 STEPS = ["설문 설계", "응답자 구성", "실측 응답 학습(선택)", "가상 응답 생성", "결과·진단"]
 
@@ -239,6 +242,8 @@ def init_state():
     store.set_default("nemotron_count_quotas", None)
     store.set_default("nemotron_region_level", "region")
     store.set_default("nemotron_facets", None)
+    # 청소년 모드(#16): 축 쿼터. 2단계를 열면 기본값으로 채워진다.
+    store.set_default("youth_dims", None)
     store.set_default("transcripts", [])
     store.set_default("use_precision", False)
     store.set_default("learned", None)
@@ -372,6 +377,22 @@ def _is_current_state_saved() -> bool:
         return False
 
 
+def _generation_inputs() -> tuple[str, str, dict | None]:
+    """4단계 생성에 쓸 (persona_source, respondent_mode, persona_dims) 확정 (#16).
+
+    단일 진실 원천은 persona_source다 — respondent_mode는 저장하지 않고
+    파생한다. 청소년 모드는 성인 persona_dims 대신 youth_dims를 쓴다
+    (별도 상태 키, 구 프로젝트에는 None).
+    """
+    source = store.get("persona_source") or "nemotron"
+    respondent_mode = "youth" if source == "youth" else "adult"
+    if source == "youth":
+        dims = store.get("youth_dims") or default_youth_dims()
+    else:
+        dims = store.get("persona_dims")
+    return source, respondent_mode, dims
+
+
 def _persona_configured() -> bool:
     """응답자 구성(2단계)이 유효한 분포로 채워져 있는지 반환 (B-3 완료 판정용).
 
@@ -381,6 +402,12 @@ def _persona_configured() -> bool:
     한 번이라도 연 프로젝트는 Nemotron 기본값으로 유효 판정이 된다.
     """
     source = store.get("persona_source") or "nemotron"
+    if source == "youth":
+        # 청소년(#16): 축 쿼터가 채워져 있고 합계가 100%여야 한다.
+        dims = store.get("youth_dims")
+        if not dims:
+            return False
+        return not validate_youth_dims(dims)
     if source == "manual":
         dims = store.get("persona_dims") or {}
         if not dims:
@@ -1329,6 +1356,7 @@ def _load_project_to_store(pid: str):
         "nemotron_count_quotas": None,
         "nemotron_region_level": "region",
         "nemotron_facets": None,
+        "youth_dims": None,
         "transcripts": [],
         "use_precision": False,
         "learned": None,
@@ -1481,6 +1509,7 @@ def _init_blank_project_state(new_pid):
     store.set("nemotron_count_quotas", None)
     store.set("nemotron_region_level", "region")
     store.set("nemotron_facets", None)
+    store.set("youth_dims", None)
     store.set("transcripts", [])
     store.set("use_precision", False)
     store.set("learned", None)
@@ -2750,6 +2779,86 @@ def _render_nemotron_quota_ui() -> bool:
 
 
 # ----------------------------------------------------------------------------
+# 청소년 모드 쿼터 UI (#16)
+# ----------------------------------------------------------------------------
+# 화면에서 편집하는 축 (학년·고교유형은 조건부 자동 배분이라 편집하지 않는다).
+YOUTH_QUOTA_EDITABLE_DIMS = ("성별", "학교급", "지역", "가족유형", "학업성적",
+                             "경제수준")
+
+
+def _youth_quota_defaults() -> dict:
+    """청소년 쿼터 기본값 (core/youth_persona의 깊은 복사)."""
+    return default_youth_dims()
+
+
+def _render_youth_quota_ui() -> bool:
+    """청소년 모드 쿼터 입력 UI (#16).
+
+    편집: 성별·학교급·지역·가족유형·학업성적·경제수준 (기본값 = 인구구성 분포).
+    자동: 학년(학교급 안에서 조건부)·고교유형(고등학교만).
+
+    Returns:
+        쿼터가 유효한지 (필수 축이 모두 있고 축별 합계 100%).
+    """
+    st.markdown(
+        '<div style="font-size:0.95rem; line-height:1.65; color:#334155;">'
+        "청소년 모드: 만 10~18세 재학생 패널을 <b>구조화 축만으로</b> "
+        "구성합니다(자유서술·정치 축 없음). 초기값은 2024 아동·청소년 "
+        "인권실태조사 인구구성 분포이고, 학교급만 최대잔여법으로 정확히 "
+        "배분합니다. 이 모드는 <b>내부 검증 전용</b>입니다.</div>",
+        unsafe_allow_html=True,
+    )
+    st.caption(f"쿼터 근거: {YOUTH_SOURCE_NOTE}")
+
+    dims = store.get("youth_dims")
+    if not dims:
+        dims = _youth_quota_defaults()
+    else:
+        dims = {k: dict(v) for k, v in dims.items()}
+    # 필수 축이 빠진 옛 상태도 기본값으로 메운다 (화면이 빈 축을 보여주지 않게).
+    defaults = _youth_quota_defaults()
+    for dim, dist in defaults.items():
+        dims.setdefault(dim, dict(dist))
+
+    for dim in YOUTH_QUOTA_EDITABLE_DIMS:
+        cats = list(dims.get(dim, {}).keys())
+        if not cats:
+            continue
+        with st.container(border=True):
+            st.subheader(dim)
+            cols = st.columns(max(1, min(len(cats), 4)))
+            for i, cat in enumerate(cats):
+                with cols[i % len(cols)]:
+                    dims[dim][cat] = st.number_input(
+                        cat, min_value=0.0, max_value=100.0,
+                        value=float(dims[dim].get(cat, 0.0)),
+                        step=1.0, key=f"youth_pct_{dim}_{cat}",
+                    )
+            total = sum(float(v) for v in dims[dim].values())
+            if abs(total - 100.0) > 0.01:
+                st.error(f"합계가 100%가 아닙니다 (현재 {total:.1f}%).")
+            else:
+                st.success("합계 100% 확인")
+
+    store.set("youth_dims", dims)
+
+    st.caption(
+        "학년은 학교급 안에서 조건부로, 고교유형은 고등학교에서만 자동 "
+        "배분됩니다 (화면에서 편집하지 않습니다). n=300이면 조손·기타 "
+        "가족유형은 3~4명 수준이라 방향 판정은 양부모 vs 한부모만 봅니다."
+    )
+    if st.button("청소년 쿼터 초기화 (기본값)"):
+        # 위젯 세션 값이 남아 있으면 초기화가 화면에 반영되지 않는다.
+        for key in [k for k in list(st.session_state)
+                    if str(k).startswith("youth_pct_")]:
+            del st.session_state[key]
+        store.set("youth_dims", _youth_quota_defaults())
+        st.rerun()
+
+    return not validate_youth_dims(dims)
+
+
+# ----------------------------------------------------------------------------
 # C3 교차쿼터 표시 (워커 D, 표시 전용 — 편집 기능 없음)
 # ----------------------------------------------------------------------------
 def _cross_quota_display_data(n_ref: int) -> dict:
@@ -2873,6 +2982,16 @@ def step2():
             "모집단을 닮았다는 근거를 제시할 수 있습니다.</div>",
             unsafe_allow_html=True,
         )
+    elif source == "youth":
+        # 청소년 모드(#16): 내부 검증 전용임을 2단계에서부터 알린다.
+        st.markdown(
+            '<div style="font-size:0.95rem; line-height:1.65; color:#334155;">'
+            "청소년 모드: 초·중·고 재학생을 구조화 축(성별·학교급·학년·지역·"
+            "가족유형·학업성적·경제수준·고교유형)으로 구성합니다. 정치 축과 "
+            "자유서술 프로필은 쓰지 않습니다. 이 모드는 <b>내부 검증 전용</b>이며, "
+            "결과는 실제 아동·청소년 응답이 아닙니다.</div>",
+            unsafe_allow_html=True,
+        )
 
     dims = store.get("persona_dims")
     valid = True
@@ -2929,9 +3048,13 @@ def step2():
 
     if source == "nemotron":
         valid = _render_nemotron_quota_ui()
+    elif source == "youth":
+        valid = _render_youth_quota_ui()
 
     # C3 교차쿼터 표시 (워커 D, 표시 전용).
-    _render_cross_quota_table()
+    # 청소년 모드(#16)는 정치 축을 부여하지 않으므로 관심도×성향 표를 쓰지 않는다.
+    if source != "youth":
+        _render_cross_quota_table()
 
     st.subheader("고정밀 모드 (인터뷰 기반)")
     with st.container(border=True):
@@ -2947,6 +3070,11 @@ def step2():
                 "Nemotron 출처와는 함께 쓸 수 없습니다 — 고정밀 모드는 인터뷰 기반 "
                 "조건을 쓰기 때문에, Nemotron 선택 시 생성 단계에서 고정밀 모드가 "
                 "자동으로 꺼집니다."
+            )
+        elif store.get("persona_source") == "youth":
+            st.info(
+                "청소년 모드는 구조화 축 프로필만 쓰므로 고정밀 모드(인터뷰 "
+                "기반)와 함께 쓸 수 없습니다 — 생성 단계에서 자동으로 꺼집니다."
             )
         files = st.file_uploader(
             "인터뷰 트랜스크립트 업로드 (.txt, .md)",
@@ -3114,17 +3242,31 @@ def step4():
         st.write(f"- 페르소나 출처: {source_label}")
         n_trans = len(store.get("transcripts"))
         nemotron_on = store.get("persona_source") == "nemotron"
+        youth_on = store.get("persona_source") == "youth"
         use_precision = st.checkbox(
             "고정밀 모드 (인터뷰 기반)",
-            value=store.get("use_precision") and n_trans > 0 and not nemotron_on,
-            disabled=n_trans == 0 or nemotron_on,
+            value=(store.get("use_precision") and n_trans > 0
+                   and not nemotron_on and not youth_on),
+            disabled=n_trans == 0 or nemotron_on or youth_on,
             help="스탠포드 Generative Agents 연구: 정규화 정확도 83%. 트랜스크립트 업로드 시 활성화.",
         )
-        store.set("use_precision", use_precision and n_trans > 0 and not nemotron_on)
+        store.set("use_precision", use_precision and n_trans > 0
+                  and not nemotron_on and not youth_on)
         if nemotron_on:
             st.caption("Nemotron 출처와는 함께 쓸 수 없습니다 (인터뷰 기반 고정밀 모드와 중복됩니다).")
+        elif youth_on:
+            st.caption("청소년 모드는 구조화 축 프로필만 쓰므로 고정밀 모드(인터뷰 기반)와 함께 쓸 수 없습니다.")
         elif n_trans == 0:
             st.caption("인터뷰 트랜스크립트를 업로드하면 활성화됩니다 (2단계에서 업로드).")
+
+    # 청소년 모드(#16): 생성에 쓸 축과 응답자 모드를 여기서 확정한다.
+    # 단일 진실 원천은 persona_source이고 respondent_mode는 파생값이다.
+    _persona_source, _respondent_mode, _run_persona_dims = _generation_inputs()
+    if _respondent_mode == "youth":
+        st.info(
+            "청소년 모드로 생성합니다 — 정치 축·유보 상한·앵커 조건부 추출 "
+            "없이 구조화 프로필만 씁니다. 내부 검증 전용입니다."
+        )
 
     n = st.number_input(
         f"생성할 응답자 수 (최대 {MAX_RESPONDENTS}명)",
@@ -3174,7 +3316,7 @@ def step4():
             batch_size=DEFAULT_BATCH_SIZE, seed=store.get("gen_seed"),
             provider_id=provider, model=current_model(),
             persona_source=store.get("persona_source") or "nemotron",
-            persona_dims=store.get("persona_dims"),
+            persona_dims=_run_persona_dims,
             learned=store.get("learned"),
             transcripts=store.get("transcripts")
             if store.get("use_precision") else None,
@@ -3248,7 +3390,7 @@ def step4():
             try:
                 df = gen_service.generate_responses(
                     questions=store.get("questions"),
-                    persona_dims=store.get("persona_dims"),
+                    persona_dims=_run_persona_dims,
                     n=int(n),
                     provider_id=provider,
                     model=current_model(),
@@ -3258,6 +3400,7 @@ def step4():
                     transcripts=store.get("transcripts") if store.get("use_precision") else None,
                     use_precision=store.get("use_precision"),
                     persona_source=store.get("persona_source") or "nemotron",
+                    respondent_mode=_respondent_mode,
                     nemotron_quotas=store.get("nemotron_quotas"),
                     nemotron_count_quotas=(store.get("nemotron_count_quotas")
                                            if store.get("nemotron_quota_mode") == "count"
@@ -3419,6 +3562,15 @@ def step5():
             pass
         return
 
+    # 청소년 모드(#16): 내부 검증 전용 고지 — 결과 탭 상단 고정 표시.
+    _youth_on = (store.get("persona_source") == "youth")
+    if _youth_on:
+        st.warning(
+            "청소년 모드 — 내부 검증 전용: 이 결과는 실제 아동·청소년 응답이 "
+            "아닌 합성 응답입니다. 외부에 제공할 때는 합성응답자 방법론 고지를 "
+            "반드시 붙여야 합니다."
+        )
+
     # 진단 findings를 먼저 계산한다 — 최상단 KPI(진단 경고 건수)가 쓰므로
     # 미리보기보다 앞에서 한 번만 계산하고 아래에서 재사용한다.
     from core.diagnostics import (diagnose, format_cap_summary, format_political_block,
@@ -3444,9 +3596,14 @@ def step5():
     # cap-scope-fix 표시 3건 (c): 불일치율과 함께 "앵커 규칙 수"도
     # gen_estimation에 저장한다. 구버전 gen_estimation에는 규칙 수가
     # 없어 None이면 개수 표시 없이 비율만 표시한다 (하위 호환).
-    _anchor_rate = (store.get("gen_estimation") or {}).get("앵커 불일치율")
-    _anchor_rule_count = (store.get("gen_estimation") or {}).get("앵커 규칙 수")
-    if _anchor_rate is None:
+    _anchor_rate = None
+    _anchor_rule_count = None
+    if not _youth_on:
+        _anchor_rate = (store.get("gen_estimation") or {}).get("앵커 불일치율")
+        _anchor_rule_count = (store.get("gen_estimation") or {}).get("앵커 규칙 수")
+    # 청소년 모드(#16)는 정치 앵커(지지정당)가 없어 이 블록을 아예 건너뛴다
+    # — 캡션도 성인 전제라 청소년 모드에 보이면 안 된다.
+    if _anchor_rate is None and not _youth_on:
         try:
             from core import diagnostics as _diagnostics_mod
             _compute_anchor = getattr(
@@ -3491,6 +3648,51 @@ def step5():
             st.caption(_anchor_caption)
         except (TypeError, ValueError):
             pass
+
+    # 청소년 방향 진단 (#16, 계측 전용) — 성인 앵커 지표 대신 이 표를 보여준다.
+    # 규칙은 방향(부등호)만 쓰고, 응답을 고치거나 버리지 않는다.
+    if _youth_on:
+        _youth_report = youth_direction_report(
+            df, store.get("questions") or [])
+        st.subheader("청소년 방향 진단 (계측 전용)")
+        st.caption(
+            "실제 조사에서 확인된 방향과 비교하는 계측입니다 — 판정 기준이 "
+            "아니며 응답을 고치지 않습니다. "
+            + format_youth_direction(_youth_report)
+        )
+        if _youth_report:
+            _rows = []
+            for _r in _youth_report["규칙"]:
+                _obs_text = ", ".join(
+                    (f"{_group} {_v['비율']:.1f}% (n={_v['표본']})"
+                     if _v["비율"] is not None
+                     else f"{_group} — (n={_v['표본']})")
+                    for _group, _v in _r["관측"].items())
+                _rows.append({
+                    "규칙": _r["id"],
+                    "기대 방향": _r["기대"],
+                    "관측": _obs_text,
+                    "판정": ({True: "일치", False: "불일치"}
+                             .get(_r["일치"], "확인 불가")),
+                })
+            st.dataframe(pd.DataFrame(_rows), use_container_width=True,
+                         hide_index=True)
+            for _p in (_youth_report.get("P1"), _youth_report.get("P2")):
+                if not _p:
+                    continue
+                _detail = ""
+                if _p.get("관측"):
+                    _detail = " · " + ", ".join(
+                        f"{_k} {_v:.1f}%" if isinstance(_v, (int, float))
+                        else f"{_k} {_v['비율']:.1f}% (n={_v['표본']})"
+                        if isinstance(_v, dict) and _v.get("비율") is not None
+                        else f"{_k} —"
+                        for _k, _v in _p["관측"].items())
+                st.caption(f"{_p['라벨']} — {_p['상태']}{_detail}")
+            st.caption(
+                "개인 수준 규칙(P1·P2)은 실측 교차표가 없어 판정선에서 "
+                "제외하고 표시만 합니다."
+            )
 
     # C3 상한 적용 표시 (cap-scope-fix 표시 3건 (b)): services.py가
     # gen_estimation에 저장한 "상한 적용" 요약을 표시한다. 값이 없으면

@@ -30,6 +30,7 @@ PROJECT_STATE_KEYS = [
     "nemotron_count_quotas",
     "nemotron_region_level",
     "nemotron_facets",
+    "youth_dims",  # 청소년 모드(#16): 축 쿼터. 구 프로젝트에는 없어 None으로 복원된다.
     "transcripts",
     "use_precision",
     "learned",

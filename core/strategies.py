@@ -684,6 +684,11 @@ class BlockJointStrategy(GenerationStrategy):
 
     # -- 지원 조건 ---------------------------------------------------------
     def supports(self, q: dict, ctx: GenerationContext) -> bool:
+        # 청소년 모드(#16): 정치 축이 없으므로 정치 블록 공동 추출을 쓰지
+        # 않는다. cells_ready·역할이 우연히 갖춰져도 표를 뽑지 않도록
+        # 다른 조건보다 먼저 막는다 (성인 경로는 기본값 "adult"라 무변경).
+        if getattr(ctx, "respondent_mode", "adult") == "youth":
+            return False
         roles = getattr(ctx, "political_roles", None) or {}
         if not roles or not roles_are_usable(roles):
             return False
