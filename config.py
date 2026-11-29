@@ -344,6 +344,21 @@ PROVIDER_SPECS = {
 
             },
 
+            {
+
+                # Gemini 3.x와 역량이 달라 providers.py가 호출 본문을 바꿔
+                # 보낸다(thinkingConfig 제외·시스템 지시 병합). 기본값으로는
+                # 쓰지 않고 선택·최후 폴백용으로 목록 맨 뒤에 둔다.
+                "id": "gemma-3-12b-it",
+
+                "label": "Gemma 3 12B (구글 오픈 모델)",
+
+                "description": "무료 티어 30 RPM·15,000 TPM·14,400 RPD로 하루 한도가 넓다. Gemini 3.x보다 품질이 낮으니 대량 예비 실행·한도 소진 시 폴백용. thinking·시스템 지시 미지원(서버 호출 시 자동 우회).",
+
+                "source": "Gemma 3 모델 카드 (gemma.ai/models/gemma-3)·Gemini API rate limits (ai.google.dev/gemini-api/docs/rate-limits)",
+
+            },
+
         ],
 
     },
