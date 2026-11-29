@@ -188,7 +188,7 @@ from core import (QUESTION_TYPE_REGISTRY, PROVIDER_REGISTRY, ExportService, Gene
                   ProjectStore, PROJECT_STATE_KEYS, SheetsProjectStore,
                   HybridProjectStore,
                   load_nemotron_extract, nemotron_default_quotas)
-from core.diagnostics import format_fallback_warning
+from core.diagnostics import format_fallback_warning, model_switched
 from core.party_balance import format_party_balance
 
 STEPS = ["설문 설계", "응답자 구성", "실측 응답 학습(선택)", "가상 응답 생성", "결과·진단"]
@@ -3074,7 +3074,7 @@ def step4():
                 store.set("results_df", df)
                 prov = get_provider(provider)
                 used_model = prov.last_used_model or current_model()
-                auto_switched = used_model != current_model()
+                auto_switched = model_switched(current_model(), used_model)
                 gen_meta = {
                     "생성일시": _fmt_kst_now() + " KST",
                     "AI": prov.label,
