@@ -1,0 +1,816 @@
+"""정치 블록 공동 추출 (4차 릴리스 ①-B — 피주임).
+
+683·684에서 반복 확인된 두 문제를 **생성 구조**로 줄인다.
+    · 이분형 문항 50:50 수렴 — 정당 지지가 이념 축에 조건화되지 않는다
+      (683: 진보-보수 간 민주 지지 차 1.4%p).
+    · 앵커 불일치 — 정당 지지와 직무·견제 답이 따로 샘플링되어 개인 수준
+      결합이 생기지 않는다(683 실측에서 무당·군소 쪽 질량까지 함께 어긋남).
+
+방식(설계 문서 §1.3)
+    Q2를 응답자별로 따로 뽑지 않고, **정치 관심도 × 정치 성향 9셀 ×
+    (정당 → 직무·견제·전망) 조건부 표를 실행당 1회** 추출해 셀마다 같은 표를
+    공유한다. 응답자는 자기 셀 행에서 정당을 먼저 뽑고, 나머지 정치 문항은
+    그 정당이 속한 **블록 행**에서 뽑는다.
+
+    · 정당 선택이 이념 셀에 구조적으로 조건화된다.
+    · 정당 → 직무·견제가 같은 표 안에서 나오므로 개인 수준 앵커 불일치가
+      구조적으로 줄어든다(남는 것은 표 안의 잔여 확률뿐).
+    · 응답자별 잡음(hedging)이 사라져 무당·군소 분산도 줄어든다.
+
+표 크기를 줄이기 위한 실행상 선택
+    조건부 행의 키를 정당 **보기**가 아니라 정당 **블록**(주요정당 = 보기
+    그대로, 그 밖의 정당 = "군소정당", 무당·유보 = "무당·유보")으로 둔다.
+    보기 8개 × 문항 3개 × 9셀을 그대로 요구하면 출력이 3~4배가 되어
+    MAX_TOKENS·파싱 실패 위험이 커진다. 블록 단위로도 "정당 → 조건부"라는
+    구조 보장은 그대로다(같은 블록을 고른 응답자는 같은 조건부 행을 쓴다).
+
+안전장치
+    - 정치 역할이 2개 이상 + **정당 지지 역할 포함**일 때만 동작한다.
+      조건부 표의 키가 정당이므로 정당 문항이 없으면 표가 성립하지 않는다.
+    - 응답 300명 미만, 관심도·성향 셀 정보가 없는 프로젝트, 학습된 분포가
+      있는 정당 문항이면 전략이 선택되지 않는다 → 기존 경로 그대로.
+    - 표 추출·검증 실패는 `ConditionalElicitationStrategy`로 폴백한다
+      (예외를 밖으로 던져 실행을 죽이지 않는다).
+    - 확률 표기는 소수(0~1)를 기본으로 하되, 퍼센트(0~100)로 온 행은 100으로
+      나눠 정규화한다. 합이 0.9~1.1을 벗어나면 표 오류로 보고 재시도한다.
+    - 값이 없으면 항목을 비우고 사유를 남긴다 — 확률을 창작·보간하지 않는다.
+
+계측
+    `summarize_political_block()` → `gen_estimation["정치 블록 표"]` 요약
+    (사용/폴백 여부, 시도 횟수, 셀별 정당 분포, 블록별 응답자, 블록×견제
+    방향, 표 원본). 앵커 불일치율 자체는 5단계에서 기존
+    `diagnostics.compute_anchor_mismatch`가 다시 계산한다 — 이 모듈의
+    "블록×견제방향"은 그 값이 줄어야 하는 **구조적 근거**를 보여주는
+    보조 지표다.
+
+알려진 한계
+    - 표는 실행당 1회 추출이므로 LLM이 셀 방향을 잘못 잡으면 전 응답자가
+      같은 방향으로 틀린다(분산은 줄고 편향은 남을 수 있다 — 설계 문서가
+      ①-B를 A/B로 측정하라고 한 이유).
+    - 체크포인트 재개 시 완료 배치도 난수 재현을 위해 다시 도는 경로가
+      있으므로, 재개 실행의 `응답자` 계측은 실제 행 수보다 클 수 있다.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import unicodedata
+
+from .party_balance import (is_major_party_option, is_none_option,
+                            is_party_question)
+from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
+
+# ---------------------------------------------------------------------------
+# 상수
+# ---------------------------------------------------------------------------
+INTEREST_LEVELS = ("높음", "보통", "낮음")
+IDEOLOGY_LEVELS = ("진보", "중도", "보수")
+
+# 셀 라벨 (프롬프트·표·계측에서 같은 문자열을 쓴다).
+CELL_LABELS = tuple(f"{i}×{d}" for i in INTEREST_LEVELS for d in IDEOLOGY_LEVELS)
+
+# 정치 역할 키
+ROLE_PARTY = "party"
+ROLE_JOB = "job"
+ROLE_CONTEST = "contest"
+ROLE_OUTLOOK = "outlook"
+POLITICAL_ROLES = (ROLE_PARTY, ROLE_JOB, ROLE_CONTEST, ROLE_OUTLOOK)
+
+ROLE_LABELS = {
+    ROLE_PARTY: "정당 지지",
+    ROLE_JOB: "직무평가",
+    ROLE_CONTEST: "정부 지원·견제",
+    ROLE_OUTLOOK: "경제·정치 전망",
+}
+
+# 정당 블록 라벨 (주요정당은 보기 문자열 자체를 라벨로 쓴다).
+BLOCK_MINOR = "군소정당"
+BLOCK_NONE = "무당·유보"
+
+# 이 전략을 켜는 최소 응답자 수. 9셀에 5명 미만씩 들어가는 표본에서는
+# 셀 단위 조건화가 잡음을 키우므로 기존 경로를 쓴다.
+BLOCK_MIN_RESPONDENTS = 300
+
+# 행 합 허용 범위 — 이 안이면 재정규화, 밖이면 표 오류(재시도).
+PROB_SUM_TOL = 0.10
+
+# 퍼센트 표기 판정 범위 (0~100으로 온 행).
+PERCENT_SUM_RANGE = (90.0, 110.0)
+
+# ---------------------------------------------------------------------------
+# 정치 역할 판정 — 보기 문자열이 아니라 문항 역할을 본다 (4차 ②와 같은 원칙)
+# ---------------------------------------------------------------------------
+# 직무평가: 대통령의 직무·국정 수행을 묻는 문항.
+JOB_TEXT_MARKERS = ("직무", "국정 운영", "국정운영", "국정 수행", "국정수행")
+JOB_PERSON_MARKERS = ("대통령", "국정")
+
+# 정부 지원·견제: 후보 당선·견제를 묻는 문항.
+CONTEST_TEXT_MARKERS = ("당선", "견제")
+CONTEST_COMPANION_MARKERS = ("후보", "여당", "야당", "정부")
+
+# 경제·정치 전망: "전망"만으로 잡으면 집값·임대료 전망(680)까지 걸리므로
+# 정치·경제 영역 표지를 함께 요구한다.
+OUTLOOK_TEXT_MARKERS = ("전망", "좋아질", "나빠질", "좋아지", "나빠지")
+OUTLOOK_DOMAIN_MARKERS = (
+    "경제", "정치", "국정", "민생", "살림살이", "대통령", "정부", "국회",
+    "정당", "여당", "야당",
+)
+
+# 보기 라벨에서 견제 방향을 읽는 표지 (블록×견제방향 계측용).
+DIRECTION_RULING = ("여당",)
+DIRECTION_OPPOSITION = ("야당",)
+DIRECTION_OTHER = "그 외"
+
+
+# ---------------------------------------------------------------------------
+# 문항 역할
+# ---------------------------------------------------------------------------
+def _is_single_choice(q: dict) -> bool:
+    """단일선택 문항인가 (표 기반 조건화는 단일선택만 지원한다)."""
+    if not isinstance(q, dict):
+        return False
+    if str(q.get("type") or "single") != "single":
+        return False
+    try:
+        return get_question_type("single").is_choice
+    except Exception:  # 문항 유형 레지스트리가 비어 있어도 죽지 않게
+        return False
+
+
+def _role_of(q: dict) -> str | None:
+    """한 문항의 정치 역할. 우선순위: 정당 → 직무 → 견제 → 전망."""
+    if is_party_question(q):
+        return ROLE_PARTY
+    text = str(q.get("text") or "")
+    if not text:
+        return None
+    if any(m in text for m in JOB_TEXT_MARKERS) and any(
+            m in text for m in JOB_PERSON_MARKERS):
+        return ROLE_JOB
+    if any(m in text for m in CONTEST_TEXT_MARKERS) and any(
+            m in text for m in CONTEST_COMPANION_MARKERS):
+        return ROLE_CONTEST
+    if any(m in text for m in OUTLOOK_TEXT_MARKERS) and any(
+            m in text for m in OUTLOOK_DOMAIN_MARKERS):
+        return ROLE_OUTLOOK
+    return None
+
+
+def detect_political_roles(questions: list[dict] | None) -> dict[str, str]:
+    """문항 목록 → {qid: 역할}. 역할마다 **첫 문항 하나**만 잡는다.
+
+    같은 역할의 두 번째 문항은 표에 들어가지 않고 기존 경로로 간다
+    (표 키가 문항 id라 중복 역할을 넣으면 출력이 배로 늘고 해석이 모호해진다).
+    단일선택이 아닌 문항은 대상이 아니다.
+    """
+    roles: dict[str, str] = {}
+    taken: set[str] = set()
+    for q in questions or []:
+        if not _is_single_choice(q):
+            continue
+        qid = str(q.get("id") or "")
+        if not qid:
+            continue
+        role = _role_of(q)
+        if role is None or role in taken:
+            continue
+        roles[qid] = role
+        taken.add(role)
+    return roles
+
+
+def roles_are_usable(roles: dict[str, str] | None) -> bool:
+    """표를 만들 수 있는 역할 구성인가 — 정치 역할 2개 이상 + 정당 포함."""
+    roles = roles or {}
+    values = set(roles.values())
+    return len(values) >= 2 and ROLE_PARTY in values
+
+
+def has_political_cells(persona_dims: dict | None,
+                        persona_source: str = "manual") -> bool:
+    """관심도×성향 셀 정보가 응답자에게 부여되는 프로젝트인가.
+
+    Nemotron 모드는 패널 추출 직후 `attach_political_axes`가 두 축을
+    부여하므로 항상 셀이 있다. 직접 분포 모드는 두 차원이 모두 설정된
+    경우에만 셀이 있다.
+    """
+    if str(persona_source or "") == "nemotron":
+        return True
+    dims = persona_dims or {}
+    return "정치 관심도" in dims and "정치 성향" in dims
+
+
+def _level(persona: dict | None, keys: tuple[str, ...],
+           levels: tuple[str, ...]) -> str | None:
+    if not isinstance(persona, dict):
+        return None
+    for key in keys:
+        val = persona.get(key)
+        if val and str(val) in levels:
+            return str(val)
+    return None
+
+
+def persona_cell(persona: dict | None) -> str | None:
+    """응답자 레코드 → 셀 라벨("높음×진보"). 정보가 없으면 None.
+
+    키 우선순위는 strategies._interest_level/_ideology_level과 같다
+    (Nemotron 부여 키 → 직접 분포 차원명).
+    """
+    interest = _level(persona, ("political_interest", "정치 관심도"),
+                      INTEREST_LEVELS)
+    ideology = _level(persona, ("political_ideology", "정치 성향"),
+                      IDEOLOGY_LEVELS)
+    if interest and ideology:
+        return f"{interest}×{ideology}"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 정당 블록
+# ---------------------------------------------------------------------------
+def party_blocks(options: list[str] | None) -> dict[str, list[str]]:
+    """정당 지지 보기 → 블록 사전. 주요정당 → 그 보기, 그 밖 → 군소, 무당 → 무당.
+
+    반환 순서는 주요정당(보기 순) → 군소정당 → 무당·유보로 고정한다
+    (프롬프트·표·표시가 같은 순서를 쓴다).
+    """
+    majors: dict[str, list[str]] = {}
+    minor: list[str] = []
+    none: list[str] = []
+    for o in (options or []):
+        o = str(o)
+        if is_none_option(o):
+            none.append(o)
+        elif is_major_party_option(o):
+            majors.setdefault(o, []).append(o)
+        else:
+            minor.append(o)
+    blocks: dict[str, list[str]] = dict(majors)
+    if minor:
+        blocks[BLOCK_MINOR] = minor
+    if none:
+        blocks[BLOCK_NONE] = none
+    return blocks
+
+
+def block_of_option(blocks: dict[str, list[str]] | None) -> dict[str, str]:
+    """{정당 보기: 블록 라벨}."""
+    out: dict[str, str] = {}
+    for label, opts in (blocks or {}).items():
+        for o in opts:
+            out[str(o)] = label
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 프롬프트
+# ---------------------------------------------------------------------------
+def build_block_prompt(roles: dict[str, str], cells=CELL_LABELS,
+                       questions: list[dict] | None = None) -> str:
+    """실행당 1회 추출할 조건부 표의 프롬프트.
+
+    문항·보기는 `dist_prompt_fragment`를 그대로 써서 기존 분포추출
+    프롬프트와 같은 보기 표기를 유지한다(보기 문자열 복사 지시 포함).
+    벤치마크 목표 수치·특정 보기 지시는 넣지 않는다.
+    """
+    roles = roles or {}
+    by_id = {str(q.get("id")): q for q in (questions or [])
+             if isinstance(q, dict)}
+    party_qid = next((qid for qid, r in roles.items() if r == ROLE_PARTY), None)
+    cond_qids = [qid for qid, r in roles.items()
+                 if r != ROLE_PARTY and qid in by_id]
+    party_q = by_id.get(party_qid) if party_qid else None
+    party_options = (get_question_type("single").options_for(party_q)
+                     if party_q else [])
+    blocks = party_blocks(party_options)
+    cells = tuple(cells or CELL_LABELS)
+
+    q_lines = []
+    for qid in [party_qid] + cond_qids:
+        q = by_id.get(qid)
+        if not q:
+            continue
+        q_lines.append(f"[{ROLE_LABELS.get(roles.get(qid), roles.get(qid))}]")
+        q_lines.append(get_question_type(q.get("type", "single"))
+                       .dist_prompt_fragment(q))
+    qblock = "\n".join(q_lines)
+
+    block_lines = []
+    for label, opts in blocks.items():
+        block_lines.append(f"- {label}: {', '.join(opts)}")
+    blockblock = "\n".join(block_lines)
+
+    example_block = next(iter(blocks), "정당A")
+    example_q = cond_qids[0] if cond_qids else "Q1"
+    return f"""당신은 한국 정치 여론조사의 응답 분포 추정 전문가입니다.
+아래 정치 문항들에 대해, 응답자를 정치 관심도(높음·보통·낮음) × 정치 성향(진보·중도·보수)의
+9개 셀로 나눴을 때의 **결합 분포 표**를 하나만 추정하세요.
+이 표는 이 실행의 모든 응답자가 공유합니다.
+
+[정치 문항]
+{qblock}
+
+[정당 블록] — 정당 지지 문항의 보기를 아래 블록으로 묶었습니다.
+{blockblock}
+
+[요구]
+1) 각 셀의 "party": 정당 지지 문항의 보기별 선택 확률. (합 1)
+2) 각 셀의 "blocks": 블록마다, 그 정당을 지지하는 사람들이 나머지 정치 문항에서
+   각 보기를 고를 조건부 확률. (블록 × 문항마다 합 1)
+   - 정치 성향·관심도에 따라 정당 선택 자체가 달라지게 하세요.
+   - 같은 블록 안에서는 정당 지지와 모순되지 않게 하세요
+     (그 정당을 지지하는 사람들이 실제로 답할 법한 분포).
+   - 무당·유보 블록은 정당을 고르지 않은 사람들의 분포입니다.
+
+[출력 형식]
+JSON 객체로만 출력하세요. 설명이나 코드펜스 없이 아래 형식 그대로:
+{{"높음×진보": {{"party": {{"{example_block}": 0.5, "...": 0.1}},
+               "blocks": {{"{example_block}": {{"{example_q}": {{"...": 0.6}}, ...}},
+                          "...": {{...}}}}}},
+ "높음×중도": {{...}}, ... , "낮음×보수": {{...}}}}
+
+- 셀 키는 정확히 다음 {len(cells)}개만 사용하세요: {', '.join(cells)}
+- 보기 문자열은 위 보기 목록의 문자열을 그대로 복사하세요.
+- 확률은 0~1 사이 실수로 쓰고, 각 행의 합은 1로 맞추세요.
+- 없는 셀·없는 블록·없는 문항을 빼지 마세요. 모두 채우세요."""
+
+
+# ---------------------------------------------------------------------------
+# JSON 파싱 도우미
+# ---------------------------------------------------------------------------
+def _strip_fences(text: str) -> str:
+    t = str(text or "").strip()
+    for fence in ("```json", "```JSON", "```"):
+        if t.startswith(fence):
+            t = t[len(fence):].strip()
+            if t.endswith("```"):
+                t = t[:-3].strip()
+            break
+    return t
+
+
+def _loads_object(raw) -> dict:
+    """LLM 출력 → dict. 배열·코드펜스·앞뒤 설명을 방어적으로 처리한다."""
+    if isinstance(raw, dict):
+        return raw
+    text = _strip_fences(raw)
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError("정치 블록 표: JSON 객체를 찾을 수 없습니다.")
+    try:
+        obj = json.loads(text[start:end + 1])
+    except json.JSONDecodeError as e:
+        raise ValueError(f"정치 블록 표: JSON 파싱 실패({e.msg}).") from None
+    if not isinstance(obj, dict):
+        raise ValueError("정치 블록 표: 최상위가 객체가 아닙니다.")
+    return obj
+
+
+def _norm_key(value) -> str:
+    """셀·블록 키 비교용 정규화 — NFKC + 공백·곱셈기호 제거.
+
+    "높음×진보"·"높음x진보"·"높음 진보"가 모두 같은 키로 모이게 한다.
+    """
+    t = unicodedata.normalize("NFKC", str(value or ""))
+    for v in (" ", "×", "x", "X", "*", "✕", "✖", "⋅"):
+        t = t.replace(v, "")
+    return t.lower()
+
+
+def _qid_digits(value) -> str:
+    """'Q1'·'q1'·'1'·'Q1(직무)' → '1'."""
+    m = re.search(r"(\d+)", str(value or ""))
+    return m.group(1) if m else ""
+
+
+def _find_cell_row(obj: dict, cell: str) -> dict | None:
+    """표에서 셀 행을 찾는다. 정확 일치 → 셀 구성어(관심도·성향) 동시 포함."""
+    target = _norm_key(cell)
+    for key, val in obj.items():
+        if _norm_key(key) == target and isinstance(val, dict):
+            return val
+    parts = [_norm_key(p) for p in str(cell).split("×") if _norm_key(p)]
+    if len(parts) < 2:
+        return None
+    hits = [val for key, val in obj.items()
+            if isinstance(val, dict)
+            and all(p in _norm_key(key) for p in parts)]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _find_nested_cells(obj: dict, cells) -> dict:
+    """최상위 키가 셀이 아니면(래퍼가 있으면) 한 단계 안쪽에서 셀 묶음을 찾는다."""
+    if any(_find_cell_row(obj, c) is not None for c in cells):
+        return obj
+    for val in obj.values():
+        if isinstance(val, dict) and isinstance(val.get("cells"), dict):
+            return val["cells"]
+        if isinstance(val, dict) and any(
+                _find_cell_row(val, c) is not None for c in cells):
+            return val
+    return obj
+
+
+def _pick_row(raw_row: dict, names: tuple[str, ...]) -> dict | None:
+    """행 dict에서 지정한 이름(정규화 비교)의 하위 dict를 찾는다."""
+    if not isinstance(raw_row, dict):
+        return None
+    norm_names = {_norm_key(n) for n in names}
+    for key, val in raw_row.items():
+        if _norm_key(key) in norm_names and isinstance(val, dict):
+            return val
+    return None
+
+
+def _scaled_raw(raw: dict | None) -> dict:
+    """퍼센트(0~100) 표기 행을 소수(0~1)로 되돌린 사본.
+
+    `probs_from_elicited`가 보기별 값을 1.0에서 자르므로, 스케일 조정은
+    그 전에 원값 단위로 해야 한다(62 → 0.62).
+    """
+    raw = dict(raw) if isinstance(raw, dict) else {}
+    numeric = 0.0
+    for v in raw.values():
+        try:
+            numeric += float(v)
+        except (TypeError, ValueError):
+            continue
+    if PERCENT_SUM_RANGE[0] <= numeric <= PERCENT_SUM_RANGE[1]:
+        out = {}
+        for k, v in raw.items():
+            try:
+                out[k] = float(v) / 100.0
+            except (TypeError, ValueError):
+                out[k] = v
+        return out
+    return raw
+
+
+def _row_probs(q: dict, raw: dict | None, label: str) -> dict[str, float]:
+    """한 행(보기별 확률)을 검증·정규화한다.
+
+    매칭되지 않은 질량이 임계값을 넘거나, 합이 0이거나, 0.9~1.1 밖이면
+    표 오류로 ValueError를 던진다(호출부가 재시도). 0.9~1.1은 재정규화한다.
+    퍼센트 표기(합 90~110)는 `_scaled_raw`가 미리 100으로 나눈다.
+    """
+    qtype = get_question_type(q.get("type", "single"))
+    probs, unmatched = qtype.probs_from_elicited(q, _scaled_raw(raw))
+    unmatched_mass = float(sum(unmatched.values()))
+    total = float(sum(probs.values()))
+    if unmatched_mass > UNMATCHED_MASS_THRESHOLD:
+        raise ValueError(
+            f"정치 블록 표: {label}의 미매칭 질량 합이 "
+            f"{unmatched_mass:.3f}로 임계값 {UNMATCHED_MASS_THRESHOLD}을 "
+            f"넘습니다(보기 키: {sorted(unmatched)[:4]}).")
+    if total <= 0:
+        raise ValueError(f"정치 블록 표: {label}의 확률 합이 0입니다.")
+    if not (1.0 - PROB_SUM_TOL <= total <= 1.0 + PROB_SUM_TOL):
+        raise ValueError(
+            f"정치 블록 표: {label}의 확률 합이 {total:.3f}입니다(1 기준).")
+    return {o: float(v) / total for o, v in probs.items()}
+
+
+def _resolve_block_key(key, blocks: dict[str, list[str]],
+                       option_block: dict[str, str]) -> str | None:
+    """표의 블록 키를 블록 라벨로 정규화한다(보기 이름·부분일치 허용)."""
+    nk = _norm_key(key)
+    if not nk:
+        return None
+    by_norm = {_norm_key(label): label for label in blocks}
+    if nk in by_norm:
+        return by_norm[nk]
+    by_opt = {_norm_key(o): b for o, b in option_block.items()}
+    if nk in by_opt:
+        return by_opt[nk]
+    # 부분일치(모델이 "국민의힘 지지층"처럼 덧붙인 경우)
+    hits = [label for nk2, label in by_norm.items()
+            if nk2 and (nk2 in nk or nk in nk2)]
+    if len(hits) == 1:
+        return hits[0]
+    opt_hits = {b for o, b in by_opt.items() if o and (o in nk or nk in o)}
+    if len(opt_hits) == 1:
+        return opt_hits.pop()
+    if "무당" in nk or "없음" in nk or "유보" in nk:
+        return BLOCK_NONE if BLOCK_NONE in blocks else None
+    if "군소" in nk or "기타" in nk:
+        return BLOCK_MINOR if BLOCK_MINOR in blocks else None
+    return None
+
+
+def _average_rows(rows: list[dict[str, float]], options: list[str]) -> dict[str, float]:
+    """여러 행의 평균(셀 정보가 없는 응답자용 폴백)."""
+    if not rows:
+        return {o: 0.0 for o in options}
+    acc = {o: 0.0 for o in options}
+    for row in rows:
+        for o in options:
+            acc[o] += float(row.get(o, 0.0))
+    n = float(len(rows))
+    return {o: v / n for o, v in acc.items()}
+
+
+def _direction_summary(table: dict) -> dict:
+    """블록×견제방향 — 표 기준 앵커 일관성 보조 지표.
+
+    견제 문항(있다면)의 조건부 행에서 "여당"·"야당" 보기 질량을 블록별로
+    평균한다. 정당 지지 블록과 견제 방향이 표 안에서 어느 정도로 갈리는지
+    보여준다(개인 수준 계측은 5단계의 앵커 불일치율이 담당).
+    """
+    contest_qid = None
+    for qid in table["questions"]["conditional"]:
+        if table["roles"].get(qid) == ROLE_CONTEST:
+            contest_qid = qid
+            break
+    if not contest_qid:
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    for block in table["blocks"]:
+        sums = {DIRECTION_RULING[0]: 0.0, DIRECTION_OPPOSITION[0]: 0.0,
+                DIRECTION_OTHER: 0.0}
+        n = 0
+        for row in table["cells"].values():
+            probs = (row.get("blocks", {}).get(block, {}) or {}).get(contest_qid)
+            if not probs:
+                continue
+            n += 1
+            for opt, p in probs.items():
+                if any(m in str(opt) for m in DIRECTION_RULING):
+                    sums[DIRECTION_RULING[0]] += float(p)
+                elif any(m in str(opt) for m in DIRECTION_OPPOSITION):
+                    sums[DIRECTION_OPPOSITION[0]] += float(p)
+                else:
+                    sums[DIRECTION_OTHER] += float(p)
+        if n:
+            out[block] = {k: round(v / n, 4) for k, v in sums.items()}
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 표 파싱·검증
+# ---------------------------------------------------------------------------
+def parse_block_table(raw, cells=CELL_LABELS,
+                      questions: list[dict] | None = None) -> dict:
+    """LLM 원출력 → 검증된 표 dict.
+
+    구조::
+
+        {"cells": {셀: {"party": {보기: p},
+                        "blocks": {블록: {qid: {보기: p}}}}},
+         "cell_labels": [...], "fallback": {"party": {...}, "blocks": {...}},
+         "blocks": {블록: [보기...]}, "block_of_option": {보기: 블록},
+         "party_options": [...], "questions": {"party": qid,
+                                               "conditional": [qid...]},
+         "roles": {qid: 역할}, "direction": {블록: {"여당": p, ...}},
+         "attempts": 0}
+
+    셀 누락·행 누락·확률 합 불일치·보기 미매칭은 ValueError다
+    (호출부가 최대 3회 재시도, 모두 실패하면 기존 경로 폴백).
+    """
+    obj = _loads_object(raw)
+    cells = tuple(cells or CELL_LABELS)
+    roles = detect_political_roles(questions)
+    if not roles_are_usable(roles):
+        raise ValueError("정치 블록 표: 정치 역할 2개 이상(정당 포함)이 필요합니다.")
+    by_id = {str(q.get("id")): q for q in (questions or []) if isinstance(q, dict)}
+    party_qid = next(qid for qid, r in roles.items() if r == ROLE_PARTY)
+    party_q = by_id.get(party_qid)
+    if party_q is None:
+        raise ValueError("정치 블록 표: 정당 지지 문항을 찾을 수 없습니다.")
+    cond_qids = [qid for qid, r in roles.items()
+                 if r != ROLE_PARTY and qid in by_id]
+    if not cond_qids:
+        raise ValueError("정치 블록 표: 조건부 문항이 없습니다.")
+
+    party_options = get_question_type("single").options_for(party_q)
+    blocks = party_blocks(party_options)
+    opt_block = block_of_option(blocks)
+
+    obj = _find_nested_cells(obj, cells)
+    parsed_cells: dict[str, dict] = {}
+    missing: list[str] = []
+    for cell in cells:
+        raw_cell = _find_cell_row(obj, cell)
+        if raw_cell is None:
+            missing.append(cell)
+            continue
+        raw_party = _pick_row(raw_cell, ("party", "정당", "정당지지", "정당_지지"))
+        if raw_party is None:
+            raise ValueError(f"정치 블록 표: {cell}의 party 행이 없습니다.")
+        party_probs = _row_probs(party_q, raw_party, f"{cell} party")
+
+        raw_blocks = _pick_row(raw_cell, ("blocks", "블록", "조건부",
+                                          "conditional", "blocks_by_party"))
+        if raw_blocks is None:
+            raise ValueError(f"정치 블록 표: {cell}의 blocks 행이 없습니다.")
+        block_rows: dict[str, dict[str, dict[str, float]]] = {}
+        unresolved = []
+        for key, val in raw_blocks.items():
+            label = _resolve_block_key(key, blocks, opt_block)
+            if label is None or not isinstance(val, dict):
+                unresolved.append(str(key))
+                continue
+            block_rows.setdefault(label, {})
+            for qid in cond_qids:
+                raw_q = None
+                digits = _qid_digits(qid)
+                q_text = _norm_key(by_id[qid].get("text"))
+                for qkey, qval in val.items():
+                    if str(qkey).strip() == qid or _qid_digits(qkey) == digits:
+                        raw_q = qval
+                        break
+                if raw_q is None and q_text:
+                    # 모델이 문항 id 대신 문항 문장을 키로 쓴 경우.
+                    for qkey, qval in val.items():
+                        nk = _norm_key(qkey)
+                        if nk and (nk in q_text or q_text in nk):
+                            raw_q = qval
+                            break
+                if not isinstance(raw_q, dict):
+                    continue
+                block_rows[label][qid] = _row_probs(
+                    by_id[qid], raw_q, f"{cell} {label} {qid}")
+        for label in blocks:
+            if label not in block_rows:
+                raise ValueError(
+                    f"정치 블록 표: {cell}에 블록 '{label}' 행이 없습니다"
+                    f"(읽지 못한 키: {unresolved[:3]}).")
+            for qid in cond_qids:
+                if qid not in block_rows[label]:
+                    raise ValueError(
+                        f"정치 블록 표: {cell} '{label}'에 {qid} 행이 없습니다.")
+        parsed_cells[cell] = {"party": party_probs, "blocks": block_rows}
+
+    if missing:
+        raise ValueError(
+            "정치 블록 표: 셀 누락 — " + ", ".join(missing[:4])
+            + (" 등" if len(missing) > 4 else ""))
+
+    # 셀 정보가 없는 응답자용 폴백 = 셀 평균
+    fallback_party = _average_rows([c["party"] for c in parsed_cells.values()],
+                                   party_options)
+    fallback_blocks: dict[str, dict[str, dict[str, float]]] = {}
+    for label in blocks:
+        fallback_blocks[label] = {}
+        for qid in cond_qids:
+            options = get_question_type("single").options_for(by_id[qid])
+            rows = [c["blocks"].get(label, {}).get(qid, {})
+                    for c in parsed_cells.values()]
+            fallback_blocks[label][qid] = _average_rows(rows, options)
+
+    table = {
+        "cells": parsed_cells,
+        "cell_labels": list(cells),
+        "fallback": {"party": fallback_party, "blocks": fallback_blocks},
+        "blocks": {k: list(v) for k, v in blocks.items()},
+        "block_of_option": dict(opt_block),
+        "party_options": list(party_options),
+        "questions": {"party": party_qid, "conditional": list(cond_qids)},
+        "roles": dict(roles),
+        "attempts": 0,
+    }
+    table["direction"] = _direction_summary(table)
+    return table
+
+
+# ---------------------------------------------------------------------------
+# 샘플링
+# ---------------------------------------------------------------------------
+def _normalize(probs: dict[str, float] | None) -> dict[str, float]:
+    probs = probs or {}
+    total = sum(float(v) for v in probs.values())
+    if total <= 0:
+        return {o: 1.0 / len(probs) for o in probs} if probs else {}
+    return {o: float(v) / total for o, v in probs.items()}
+
+
+def _pick(probs: dict[str, float] | None, rng: random.Random) -> str:
+    dist = _normalize(probs)
+    if not dist:
+        return ""
+    r = rng.uniform(0.0, 1.0)
+    upto = 0.0
+    for k, v in dist.items():
+        upto += v
+        if r <= upto:
+            return k
+    return next(reversed(dist))
+
+
+def sample_from_block(table: dict, cell: str | None, rng: random.Random,
+                      adjust=None) -> dict:
+    """한 응답자를 표에서 샘플링한다 — 정당 먼저, 나머지는 그 블록 행에서.
+
+    Args:
+        table:  parse_block_table 반환값.
+        cell:   응답자 셀 라벨("높음×진보") 또는 None(셀 평균 폴백).
+        rng:    난수 생성기(호출 순서가 곧 난수 소비 순서 — 결정적).
+        adjust: 선택 훅 `f(qid, probs) -> probs`. 상한(유보·군소) 배선에 쓴다.
+                정당 문항에도, 조건부 문항에도 같은 규칙으로 불린다.
+
+    Returns:
+        {"answers": {qid: 답}, "probs": {qid: 분포}, "block": 블록 라벨,
+         "cell": 셀 라벨 또는 None, "cell_fallback": bool}
+    """
+    cell_fallback = False
+    row = table["cells"].get(cell) if cell else None
+    if row is None:
+        row = table["fallback"]
+        cell_fallback = True
+    adjust = adjust or (lambda _qid, probs: probs)
+
+    party_qid = table["questions"]["party"]
+    party_probs = dict(row["party"])
+    party_probs = adjust(party_qid, party_probs) or party_probs
+    party_ans = _pick(party_probs, rng)
+    block = table["block_of_option"].get(party_ans)
+    if block is None:
+        block = BLOCK_NONE if BLOCK_NONE in table["blocks"] else next(
+            iter(table["blocks"]), BLOCK_NONE)
+
+    answers: dict[str, str] = {party_qid: party_ans}
+    probs_out: dict[str, dict[str, float]] = {party_qid: party_probs}
+    for qid in table["questions"]["conditional"]:
+        cond = (row.get("blocks", {}).get(block, {}) or {}).get(qid)
+        if not cond:
+            # 방어 폴백: 이 블록·문항 행이 없으면 셀 평균 행을 쓴다.
+            cond = (table["fallback"]["blocks"].get(block, {}) or {}).get(qid, {})
+        cond = dict(cond or {})
+        cond = adjust(qid, cond) or cond
+        answers[qid] = _pick(cond, rng)
+        probs_out[qid] = cond
+
+    return {"answers": answers, "probs": probs_out, "block": block,
+            "cell": cell, "cell_fallback": cell_fallback}
+
+
+# ---------------------------------------------------------------------------
+# 계측·표시용 요약
+# ---------------------------------------------------------------------------
+def _compact_table(table: dict | None) -> dict | None:
+    """표 원본의 소수 4자리 요약 (재현용 — 계측 저장 크기를 줄인다).
+
+    0인 보기는 빼둔다(복원 시 0으로 본다). 전체 행을 그대로 쓰면 셀 9개 ×
+    블록 4개 × 문항 3개에서 10KB를 넘어 프로젝트 상태·엑셀 메타에 부담이 된다.
+    """
+    if not isinstance(table, dict) or not table.get("cells"):
+        return None
+    cells = {}
+    for cell, row in table["cells"].items():
+        cells[cell] = {
+            "party": {o: round(float(p), 4) for o, p in row["party"].items()
+                      if float(p) > 0},
+            "blocks": {
+                b: {qid: {o: round(float(p), 4) for o, p in probs.items()
+                          if float(p) > 0}
+                    for qid, probs in rows.items()}
+                for b, rows in row["blocks"].items()
+            },
+        }
+    return {"cells": cells, "blocks": table.get("blocks"),
+            "questions": table.get("questions")}
+
+
+# 표 원본을 계측에 넣는 최대 크기(문자). 넘으면 정당 행만 남긴다.
+# 실제(조밀한) 표는 9셀 × 블록 4 × 문항 3에서 12~15KB 정도다 — 프로젝트 상태·
+# 엑셀 메타(셀 한도 5만 자)에 들어가지만, 보기·문항이 훨씬 많은 정치 설문에서
+# 무한정 커지지 않도록 상한을 둔다(넘으면 "표 생략 사유"만 남긴다).
+TABLE_JSON_MAX_CHARS = 20000
+
+
+def summarize_political_block(log: dict | None) -> dict:
+    """전략 로그 → `gen_estimation["정치 블록 표"]` 요약 dict."""
+    log = log or {}
+    used = bool(log.get("used"))
+    blocks = log.get("block_counts") or {}
+    party_dist: dict[str, dict[str, float]] = {}
+    for cell, dist in (log.get("party_dist") or {}).items():
+        if not isinstance(dist, dict) or not dist:
+            continue
+        party_dist[cell] = {str(o): round(float(p), 4)
+                            for o, p in dist.items() if float(p or 0) > 0}
+    summary = {
+        "사용": used,
+        "상태": str(log.get("status") or ("사용" if used else "미적용")),
+        "시도": int(log.get("attempts") or 0),
+        "셀 수": int(log.get("cells") or 0),
+        "응답자": int(log.get("respondents") or 0),
+        "셀 없음 폴백": int(log.get("cell_fallback") or 0),
+        "블록별 응답자": {str(k): int(v) for k, v in blocks.items()},
+        "셀별 정당 분포": party_dist,
+        "블록×견제방향": log.get("direction") or {},
+        "표": None,
+    }
+    if used:
+        compact = _compact_table(log.get("table"))
+        if compact is not None:
+            size = len(json.dumps(compact, ensure_ascii=False))
+            if size <= TABLE_JSON_MAX_CHARS:
+                summary["표"] = compact
+            else:
+                summary["표 생략 사유"] = f"표 크기 {size}자 > {TABLE_JSON_MAX_CHARS}자"
+    if not used and log.get("error"):
+        summary["오류"] = str(log.get("error"))[:200]
+    return summary

@@ -1,0 +1,602 @@
+"""정치 블록 공동 추출(4차 ①-B) 테스트.
+
+검증 축:
+    1) 문항 역할 판정 — 정치 문항만, 역할별 첫 문항만, 단일선택만
+    2) 셀·블록 구성 — 관심도×성향 9셀, 주요/군소/무당 블록
+    3) 프롬프트 — 9셀·블록·문항·보기가 들어가고 벤치마크 수치·보기 지시는 없음
+    4) 표 파싱·검증 — 정상/누락/라벨 불일치/합 불일치/퍼센트 표기/코드펜스
+    5) 샘플링 — 정당 먼저 → 그 블록 행에서 조건부, 결정성, 셀 없음 폴백, 상한 훅
+    6) 전략 게이트 — supports 5조건, STRATEGY_ORDER 위치
+    7) GenerationService 배선 — 표 1회 추출, 앵커 일관성(구조), 폴백, 무영향, 계측
+    8) 표시 — format_political_block
+
+실제 LLM 호출·네트워크 없음. 비밀값 없음. 벤치마크 목표 수치 없음.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+
+import pytest
+
+from config import STRATEGY_ORDER
+from core import political_block as pb
+from core.diagnostics import format_political_block
+from core.political_block import (BLOCK_MINOR, BLOCK_NONE, BLOCK_MIN_RESPONDENTS,
+                                  CELL_LABELS, build_block_prompt,
+                                  detect_political_roles, has_political_cells,
+                                  parse_block_table, party_blocks, persona_cell,
+                                  roles_are_usable, sample_from_block,
+                                  summarize_political_block)
+from core.services import GenerationService
+from core.strategies import (BlockJointStrategy, GenerationContext,
+                             get_strategy, select_strategy)
+
+# ---------------------------------------------------------------------------
+# 픽스처 — 683 계열 정치 설문 (실제 수치는 쓰지 않는다)
+# ---------------------------------------------------------------------------
+PARTY_OPTIONS = [
+    "더불어민주당", "국민의힘", "조국혁신당", "진보당", "개혁신당",
+    "이외 정당/단체", "지지하는 정당 없다 / 잘 모르겠다",
+]
+JOB_OPTIONS = ["잘하고 있다", "잘못하고 있다",
+               "어느 쪽도 아니다 / 잘 모르겠다(의견 유보)"]
+CONTEST_OPTIONS = [
+    "현 정부를 지원하기 위해 여당 후보가 많이 당선돼야 한다",
+    "현 정부를 견제하기 위해 야당 후보가 많이 당선돼야 한다",
+    "잘 모르겠다(의견 유보)",
+]
+OUTLOOK_OPTIONS = ["좋아질 것이다", "나빠질 것이다", "비슷할 것이다",
+                   "잘 모르겠다(의견 유보)"]
+RECHETECH_OPTIONS = ["아파트/주택", "주식", "적금·예금", "잘 모르겠다(의견 유보)"]
+
+JOB_Q = {"id": "Q1", "text": "대통령으로서의 직무를 잘 수행하고 있다고 보십니까?",
+         "type": "single", "options": JOB_OPTIONS}
+PARTY_Q = {"id": "Q2", "text": "현재 어느 정당을 지지하십니까?",
+           "type": "single", "options": PARTY_OPTIONS}
+CONTEST_Q = {"id": "Q3", "text": "현 정부를 견제하기 위해 야당 후보가 많이 당선돼야 한다",
+             "type": "single", "options": CONTEST_OPTIONS}
+OUTLOOK_Q = {"id": "Q4", "text": "향후 1년간 우리 경제가 좋아질 것인가 나빠질 것인가",
+             "type": "single", "options": OUTLOOK_OPTIONS}
+RECHETECH_Q = {"id": "Q5", "text": "가장 선호하는 재테크 수단은?",
+               "type": "single", "options": RECHETECH_OPTIONS}
+HOUSING_Q = {"id": "Q1", "text": "향후 1년간 집값이 오를 것인가 내릴 것인가",
+             "type": "single",
+             "options": ["오를 것이다", "내릴 것이다", "비슷할 것이다",
+                         "잘 모르겠다(의견 유보)"]}
+POLITICAL_QS = [JOB_Q, PARTY_Q, CONTEST_Q, OUTLOOK_Q]
+
+
+def _party_row(**over):
+    row = {o: 0.0 for o in PARTY_OPTIONS}
+    row.update(over)
+    return row
+
+
+def _block_rows(cell: str) -> dict:
+    """블록마다 조건부 행을 다르게 준다(구조 검증용)."""
+    major = "더불어민주당" if "진보" in cell else "국민의힘"
+    rows = {}
+    for label in party_blocks(PARTY_OPTIONS):
+        if label == "더불어민주당":
+            job = {"잘하고 있다": 1.0, "잘못하고 있다": 0.0,
+                   "어느 쪽도 아니다 / 잘 모르겠다(의견 유보)": 0.0}
+            contest = {CONTEST_OPTIONS[1]: 1.0, CONTEST_OPTIONS[0]: 0.0,
+                       CONTEST_OPTIONS[2]: 0.0}
+        elif label == "국민의힘":
+            job = {"잘하고 있다": 0.0, "잘못하고 있다": 1.0,
+                   "어느 쪽도 아니다 / 잘 모르겠다(의견 유보)": 0.0}
+            contest = {CONTEST_OPTIONS[0]: 1.0, CONTEST_OPTIONS[1]: 0.0,
+                       CONTEST_OPTIONS[2]: 0.0}
+        else:
+            job = {"잘하고 있다": 0.0, "잘못하고 있다": 0.0,
+                   "어느 쪽도 아니다 / 잘 모르겠다(의견 유보)": 1.0}
+            contest = {CONTEST_OPTIONS[0]: 0.0, CONTEST_OPTIONS[1]: 0.0,
+                       CONTEST_OPTIONS[2]: 1.0}
+        rows[label] = {
+            "Q1": job,
+            "Q3": contest,
+            # 전망은 블록과 무관하게 같은 행(구조 검증 대상이 아니다)
+            "Q4": {"좋아질 것이다": 0.5, "나빠질 것이다": 0.3,
+                   "비슷할 것이다": 0.2, "잘 모르겠다(의견 유보)": 0.0},
+        }
+    return rows
+
+
+def _fixed_party(cell: str) -> dict:
+    if "진보" in cell:
+        return _party_row(더불어민주당=1.0)
+    if "보수" in cell:
+        return _party_row(국민의힘=1.0)
+    return _party_row(더불어민주당=0.5, 국민의힘=0.5)
+
+
+def make_table_obj() -> dict:
+    return {cell: {"party": _fixed_party(cell), "blocks": _block_rows(cell)}
+            for cell in CELL_LABELS}
+
+
+def make_raw(obj=None) -> str:
+    return json.dumps(obj if obj is not None else make_table_obj(),
+                      ensure_ascii=False)
+
+
+def make_table() -> dict:
+    return parse_block_table(make_raw(), CELL_LABELS, POLITICAL_QS)
+
+
+# ---------------------------------------------------------------------------
+# 1) 문항 역할 판정
+# ---------------------------------------------------------------------------
+class TestDetectRoles:
+    def test_detects_four_roles(self):
+        roles = detect_political_roles(POLITICAL_QS + [RECHETECH_Q])
+        assert roles == {"Q1": "job", "Q2": "party",
+                         "Q3": "contest", "Q4": "outlook"}
+
+    def test_housing_outlook_is_not_political(self):
+        """집값 전망은 '전망' 계열이지만 정치·경제 영역 표지가 없어 제외한다."""
+        assert detect_political_roles([HOUSING_Q]) == {}
+
+    def test_welfare_support_is_not_contest(self):
+        welfare = {"id": "Q1", "text": "정부가 저소득층 지원을 늘려야 한다",
+                   "type": "single", "options": ["찬성", "반대"]}
+        assert detect_political_roles([welfare]) == {}
+
+    def test_only_first_question_per_role(self):
+        job2 = {"id": "Q9", "text": "대통령의 국정 운영을 어떻게 평가합니까?",
+                "type": "single", "options": JOB_OPTIONS}
+        roles = detect_political_roles(POLITICAL_QS + [job2])
+        assert roles["Q1"] == "job" and "Q9" not in roles
+
+    def test_multi_choice_ignored(self):
+        multi = dict(PARTY_Q)
+        multi["type"] = "multi"
+        assert detect_political_roles([multi]) == {}
+
+    def test_roles_usable_requires_party(self):
+        assert roles_are_usable({"Q1": "job", "Q2": "party"}) is True
+        assert roles_are_usable({"Q1": "job", "Q3": "contest"}) is False
+        assert roles_are_usable({"Q2": "party"}) is False
+        assert roles_are_usable({}) is False
+
+
+# ---------------------------------------------------------------------------
+# 2) 셀·블록
+# ---------------------------------------------------------------------------
+class TestCellsAndBlocks:
+    def test_persona_cell_both_key_styles(self):
+        assert persona_cell({"political_interest": "높음",
+                             "political_ideology": "진보"}) == "높음×진보"
+        assert persona_cell({"정치 관심도": "낮음",
+                             "정치 성향": "보수"}) == "낮음×보수"
+
+    def test_persona_cell_missing_or_invalid(self):
+        assert persona_cell({}) is None
+        assert persona_cell({"political_interest": "높음"}) is None
+        assert persona_cell({"political_interest": "매우 높음",
+                             "political_ideology": "진보"}) is None
+        assert persona_cell(None) is None
+
+    def test_has_political_cells(self):
+        both = {"성별": {"남성": 1.0}, "정치 관심도": {"높음": 1.0},
+                "정치 성향": {"진보": 1.0}}
+        assert has_political_cells(both) is True
+        assert has_political_cells({"성별": {"남성": 1.0}}) is False
+        assert has_political_cells({"정치 관심도": {"높음": 1.0}}) is False
+        assert has_political_cells({}, "nemotron") is True
+
+    def test_party_blocks_three_kinds(self):
+        blocks = party_blocks(PARTY_OPTIONS)
+        assert blocks["더불어민주당"] == ["더불어민주당"]
+        assert blocks["국민의힘"] == ["국민의힘"]
+        assert "조국혁신당" in blocks[BLOCK_MINOR]
+        assert blocks[BLOCK_NONE] == ["지지하는 정당 없다 / 잘 모르겠다"]
+
+
+# ---------------------------------------------------------------------------
+# 3) 프롬프트
+# ---------------------------------------------------------------------------
+class TestPrompt:
+    def test_prompt_has_cells_blocks_questions(self):
+        roles = detect_political_roles(POLITICAL_QS)
+        prompt = build_block_prompt(roles, CELL_LABELS, POLITICAL_QS)
+        for cell in CELL_LABELS:
+            assert cell in prompt
+        for label in ("더불어민주당", "국민의힘", BLOCK_MINOR, BLOCK_NONE):
+            assert label in prompt
+        for q in POLITICAL_QS:
+            assert f"{q['id']}." in prompt
+        assert "합 1" in prompt
+        assert "9개" in prompt
+
+    def test_prompt_has_no_target_numbers_or_answer_directive(self):
+        """프롬프트에는 목표 수치·특정 보기 지시가 없어야 한다(누설·과적합 방지)."""
+        roles = detect_political_roles(POLITICAL_QS)
+        prompt = build_block_prompt(roles, CELL_LABELS, POLITICAL_QS)
+        assert "%" not in prompt
+        for directive in ("반드시 ", "우선하세요", "높게 주세요"):
+            assert directive not in prompt
+
+
+# ---------------------------------------------------------------------------
+# 4) 표 파싱·검증
+# ---------------------------------------------------------------------------
+class TestParse:
+    def test_valid_table(self):
+        table = make_table()
+        assert len(table["cells"]) == len(CELL_LABELS)
+        assert table["questions"] == {"party": "Q2",
+                                      "conditional": ["Q1", "Q3", "Q4"]}
+        for row in table["cells"].values():
+            assert sum(row["party"].values()) == pytest.approx(1.0)
+            for block_rows in row["blocks"].values():
+                for probs in block_rows.values():
+                    assert sum(probs.values()) == pytest.approx(1.0)
+        assert table["block_of_option"]["조국혁신당"] == BLOCK_MINOR
+        assert table["block_of_option"]["지지하는 정당 없다 / 잘 모르겠다"] == BLOCK_NONE
+
+    def test_code_fence_and_prose(self):
+        raw = "설명입니다.\n```json\n" + make_raw() + "\n```\n끝."
+        table = parse_block_table(raw, CELL_LABELS, POLITICAL_QS)
+        assert len(table["cells"]) == len(CELL_LABELS)
+
+    def test_missing_cell_raises(self):
+        obj = make_table_obj()
+        obj.pop("낮음×보수")
+        with pytest.raises(ValueError, match="셀 누락"):
+            parse_block_table(json.dumps(obj, ensure_ascii=False),
+                              CELL_LABELS, POLITICAL_QS)
+
+    def test_missing_block_raises(self):
+        obj = make_table_obj()
+        obj["높음×진보"]["blocks"].pop(BLOCK_MINOR)
+        with pytest.raises(ValueError, match="블록"):
+            parse_block_table(json.dumps(obj, ensure_ascii=False),
+                              CELL_LABELS, POLITICAL_QS)
+
+    def test_missing_conditional_question_raises(self):
+        obj = make_table_obj()
+        obj["보통×중도"]["blocks"]["더불어민주당"].pop("Q3")
+        with pytest.raises(ValueError, match="Q3"):
+            parse_block_table(json.dumps(obj, ensure_ascii=False),
+                              CELL_LABELS, POLITICAL_QS)
+
+    def test_unknown_option_label_raises(self):
+        obj = make_table_obj()
+        # 부분일치로도 어떤 보기에 붙지 않는 라벨이면 미매칭 질량으로 잡는다.
+        obj["높음×진보"]["party"] = {"알 수 없는 정당": 1.0}
+        with pytest.raises(ValueError, match="미매칭"):
+            parse_block_table(json.dumps(obj, ensure_ascii=False),
+                              CELL_LABELS, POLITICAL_QS)
+
+    def test_row_sum_off_raises(self):
+        obj = make_table_obj()
+        obj["높음×진보"]["party"] = _party_row(더불어민주당=0.9, 국민의힘=0.9)
+        with pytest.raises(ValueError, match="확률 합"):
+            parse_block_table(json.dumps(obj, ensure_ascii=False),
+                              CELL_LABELS, POLITICAL_QS)
+
+    def test_percent_scale_is_normalized(self):
+        obj = make_table_obj()
+        obj["높음×진보"]["party"] = {opt: 0.0 for opt in PARTY_OPTIONS}
+        obj["높음×진보"]["party"].update({"더불어민주당": 60, "국민의힘": 30,
+                                          "지지하는 정당 없다 / 잘 모르겠다": 10})
+        table = parse_block_table(json.dumps(obj, ensure_ascii=False),
+                                  CELL_LABELS, POLITICAL_QS)
+        party = table["cells"]["높음×진보"]["party"]
+        assert party["더불어민주당"] == pytest.approx(0.6)
+        assert sum(party.values()) == pytest.approx(1.0)
+
+    def test_block_key_given_as_party_option(self):
+        obj = make_table_obj()
+        rows = obj["높음×진보"]["blocks"]
+        rows["조국혁신당"] = rows.pop(BLOCK_MINOR)
+        table = parse_block_table(json.dumps(obj, ensure_ascii=False),
+                                  CELL_LABELS, POLITICAL_QS)
+        assert "조국혁신당" in table["cells"]["높음×진보"]["blocks"][BLOCK_MINOR] or \
+            BLOCK_MINOR in table["cells"]["높음×진보"]["blocks"]
+
+    def test_cell_key_variants(self):
+        """모델이 '높음X진보'·'높음 진보'처럼 곱셈기호·공백을 달리 써도 같은 셀이다."""
+        obj = make_table_obj()
+        for old in ("높음×진보", "보통×중도"):
+            new = old.replace("×", "X") if "높음" in old else old.replace("×", " ")
+            obj[new] = obj.pop(old)
+        table = parse_block_table(json.dumps(obj, ensure_ascii=False),
+                                  CELL_LABELS, POLITICAL_QS)
+        assert len(table["cells"]) == len(CELL_LABELS)
+        assert table["cells"]["높음×진보"]["party"]["더불어민주당"] == pytest.approx(1.0)
+
+    def test_question_key_by_text(self):
+        """문항 id 대신 문항 문장을 키로 써도 매칭된다."""
+        obj = make_table_obj()
+        rows = obj["높음×진보"]["blocks"]["더불어민주당"]
+        rows[JOB_Q["text"]] = rows.pop("Q1")
+        table = parse_block_table(json.dumps(obj, ensure_ascii=False),
+                                  CELL_LABELS, POLITICAL_QS)
+        assert table["cells"]["높음×진보"]["blocks"]["더불어민주당"]["Q1"]["잘하고 있다"] == 1.0
+
+    def test_unusable_roles_raise(self):
+        with pytest.raises(ValueError, match="역할"):
+            parse_block_table(make_raw(), CELL_LABELS, [JOB_Q, CONTEST_Q])
+
+    def test_not_json_raises(self):
+        with pytest.raises(ValueError):
+            parse_block_table("표를 만들 수 없습니다", CELL_LABELS, POLITICAL_QS)
+
+    def test_direction_summary(self):
+        table = make_table()
+        direction = table["direction"]
+        assert direction["국민의힘"]["여당"] == pytest.approx(1.0)
+        assert direction["더불어민주당"]["야당"] == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# 5) 샘플링
+# ---------------------------------------------------------------------------
+class TestSampling:
+    def test_party_then_conditional_same_block(self):
+        """정당 → 조건부가 같은 블록 행에서 나온다(앵커 일관성의 구조 보장)."""
+        table = make_table()
+        rng = random.Random(11)
+        for _ in range(200):
+            res = sample_from_block(table, "높음×진보", rng)
+            assert res["answers"]["Q2"] == "더불어민주당"
+            assert res["block"] == "더불어민주당"
+            assert res["answers"]["Q1"] == "잘하고 있다"
+            assert res["answers"]["Q3"] == CONTEST_OPTIONS[1]
+
+    def test_conservative_cell_is_opposite(self):
+        table = make_table()
+        rng = random.Random(5)
+        for _ in range(100):
+            res = sample_from_block(table, "낮음×보수", rng)
+            assert res["answers"]["Q2"] == "국민의힘"
+            assert res["answers"]["Q1"] == "잘못하고 있다"
+            assert res["answers"]["Q3"] == CONTEST_OPTIONS[0]
+
+    def test_deterministic_with_same_seed(self):
+        table = make_table()
+        a = [sample_from_block(table, "보통×중도", random.Random(4))
+             for _ in range(1)]
+        b = [sample_from_block(table, "보통×중도", random.Random(4))]
+        assert a[0]["answers"] == b[0]["answers"]
+
+    def test_cell_fallback_uses_average(self):
+        table = make_table()
+        res = sample_from_block(table, None, random.Random(2))
+        assert res["cell_fallback"] is True
+        # 셀 평균 정당 분포 = 민주·국힘 각 1/3 … (진보 3셀 1.0, 보수 3셀 0, 중도 0.5)
+        assert res["answers"]["Q2"] in PARTY_OPTIONS
+
+    def test_adjust_hook_moves_party_choice(self):
+        table = make_table()
+
+        def force_none(qid, probs):
+            if qid != "Q2":
+                return probs
+            out = {o: 0.0 for o in PARTY_OPTIONS}
+            out["지지하는 정당 없다 / 잘 모르겠다"] = 1.0
+            return out
+
+        res = sample_from_block(table, "높음×진보", random.Random(1),
+                                adjust=force_none)
+        assert res["block"] == BLOCK_NONE
+        assert res["answers"]["Q1"].startswith("어느 쪽도 아니다")
+
+    def test_answers_cover_all_political_questions(self):
+        table = make_table()
+        res = sample_from_block(table, "보통×진보", random.Random(0))
+        assert set(res["answers"]) == {"Q1", "Q2", "Q3", "Q4"}
+
+
+# ---------------------------------------------------------------------------
+# 6) 전략 게이트
+# ---------------------------------------------------------------------------
+def _ctx(n=300, cells=True, learned=None, fn=None) -> GenerationContext:
+    ctx = GenerationContext(provider_id="gemini", model="dummy",
+                            generate_fn=fn, learned=learned or {})
+    ctx.political_roles = detect_political_roles(POLITICAL_QS + [RECHETECH_Q])
+    ctx.n_resp = n
+    ctx.political_cells_ready = cells
+    return ctx
+
+
+class TestStrategyGate:
+    def test_order_places_block_before_conditional(self):
+        assert STRATEGY_ORDER.index("block_joint") < STRATEGY_ORDER.index("conditional")
+        assert STRATEGY_ORDER[0] == "learned"
+
+    def test_supports_political_questions(self):
+        strat = BlockJointStrategy()
+        ctx = _ctx()
+        for q in POLITICAL_QS:
+            assert strat.supports(q, ctx) is True
+        assert strat.supports(RECHETECH_Q, ctx) is False
+
+    def test_supports_requires_300(self):
+        strat = BlockJointStrategy()
+        assert strat.supports(PARTY_Q, _ctx(n=BLOCK_MIN_RESPONDENTS)) is True
+        assert strat.supports(PARTY_Q, _ctx(n=BLOCK_MIN_RESPONDENTS - 1)) is False
+
+    def test_supports_requires_cells(self):
+        assert BlockJointStrategy().supports(PARTY_Q, _ctx(cells=False)) is False
+
+    def test_supports_requires_two_roles_and_party(self):
+        strat = BlockJointStrategy()
+        ctx = GenerationContext(provider_id="gemini", model="dummy")
+        ctx.political_roles = {"Q2": "party"}
+        ctx.n_resp, ctx.political_cells_ready = 300, True
+        assert strat.supports(PARTY_Q, ctx) is False
+        ctx.political_roles = {"Q1": "job", "Q3": "contest"}
+        assert strat.supports(JOB_Q, ctx) is False
+
+    def test_supports_false_when_party_is_learned(self):
+        learned = {"Q2": {"dist": {"더불어민주당": 1.0}}}
+        assert BlockJointStrategy().supports(
+            PARTY_Q, _ctx(learned=learned)) is False
+
+    def test_select_strategy_prefers_block_joint(self):
+        ctx = _ctx()
+        assert select_strategy(PARTY_Q, ctx).name == "block_joint"
+        assert select_strategy(RECHETECH_Q, ctx).name == "conditional"
+
+    def test_registered(self):
+        assert isinstance(get_strategy("block_joint"), BlockJointStrategy)
+
+
+# ---------------------------------------------------------------------------
+# 7) GenerationService 배선
+# ---------------------------------------------------------------------------
+PERSONA_DIMS = {
+    "성별": {"남성": 50.0, "여성": 50.0},
+    "정치 관심도": {"높음": 34.0, "보통": 33.0, "낮음": 33.0},
+    "정치 성향": {"진보": 34.0, "중도": 33.0, "보수": 33.0},
+}
+
+
+def _first_option_rows(prompt: str) -> list[dict]:
+    """배치 프롬프트에 나온 문항마다 첫 보기 1.0인 응답 행 목록."""
+    n = len(re.findall(r"(?m)^\d+\. ", prompt.split("[문항]")[0]))
+    qids = re.findall(r"(?m)^(Q\d+)\. ", prompt)
+    row = {}
+    for qid in qids:
+        # 프롬프트의 보기 목록 첫 항목을 그대로 고른다.
+        block = prompt.split(f"{qid}. ", 1)[1]
+        match = re.search(r"^\s+1\) (.+)$", block, re.M)
+        if match and qid not in row:
+            row[qid] = {match.group(1).strip(): 1.0}
+    return [dict(row) for _ in range(max(n, 1))]
+
+
+class _Stub:
+    def __init__(self, table=None, bad_table=False):
+        self.table = table if table is not None else make_table_obj()
+        self.bad_table = bad_table
+        self.block_calls = 0
+        self.dist_calls = 0
+
+    def __call__(self, provider_id, prompt, model):
+        if "결합 분포 표" in prompt:
+            self.block_calls += 1
+            if self.bad_table:
+                return "표를 만들 수 없습니다"
+            return json.dumps(self.table, ensure_ascii=False)
+        self.dist_calls += 1
+        return json.dumps(_first_option_rows(prompt), ensure_ascii=False)
+
+
+def _run_service(questions, stub, n=300):
+    svc = GenerationService()
+    df = svc.generate_responses(
+        questions, PERSONA_DIMS, n, provider_id="gemini", model="dummy",
+        generate_fn=stub, seed=7)
+    return svc, df
+
+
+class TestServiceWiring:
+    def test_block_table_extracted_once_per_run(self):
+        stub = _Stub()
+        svc, df = _run_service(POLITICAL_QS + [RECHETECH_Q], stub)
+        # 60배치 × 배치마다 1회가 아니라 실행 전체 1회여야 한다.
+        assert stub.block_calls == 1
+        assert len(df) == 300
+
+    def test_responses_are_anchor_coherent(self):
+        stub = _Stub()
+        svc, df = _run_service(POLITICAL_QS, stub)
+        for _, row in df.iterrows():
+            party = row["Q2"]
+            if party == "더불어민주당":
+                assert row["Q1"] == "잘하고 있다"
+                assert row["Q3"] == CONTEST_OPTIONS[1]
+            elif party == "국민의힘":
+                assert row["Q1"] == "잘못하고 있다"
+                assert row["Q3"] == CONTEST_OPTIONS[0]
+            else:
+                assert row["Q1"].startswith("어느 쪽도 아니다")
+                assert row["Q3"] == CONTEST_OPTIONS[2]
+
+    def test_estimation_and_meta_carry_block_summary(self):
+        stub = _Stub()
+        svc, _df = _run_service(POLITICAL_QS + [RECHETECH_Q], stub)
+        summary = (svc.last_estimation or {}).get("정치 블록 표")
+        assert summary and summary["사용"] is True
+        assert summary["셀 수"] == len(CELL_LABELS)
+        assert summary["응답자"] == 300
+        assert summary["블록별 응답자"]
+        assert summary["셀별 정당 분포"]["높음×진보"]["더불어민주당"] == pytest.approx(1.0)
+        assert svc.last_gen_meta["정치 블록 표"].startswith("정치 블록 표 사용")
+
+    def test_non_political_project_has_no_block_keys(self):
+        stub = _Stub()
+        dims = {"성별": {"남성": 50.0, "여성": 50.0}}
+        svc = GenerationService()
+        df = svc.generate_responses(
+            [RECHETECH_Q, HOUSING_Q], dims, 20, provider_id="gemini",
+            model="dummy", generate_fn=stub, seed=3)
+        assert len(df) == 20
+        assert stub.block_calls == 0
+        assert "정치 블록 표" not in (svc.last_estimation or {})
+        assert "정치 블록 표" not in (svc.last_gen_meta or {})
+
+    def test_small_political_run_uses_existing_path(self):
+        stub = _Stub()
+        svc, df = _run_service(POLITICAL_QS, stub, n=20)
+        assert stub.block_calls == 0          # 300명 미만 → 표 미추출
+        assert len(df) == 20
+        assert "정치 블록 표" not in (svc.last_estimation or {})
+
+    def test_table_failure_falls_back_and_reports(self):
+        stub = _Stub(bad_table=True)
+        svc, df = _run_service(POLITICAL_QS, stub)
+        assert stub.block_calls == 3          # 재시도 3회
+        assert len(df) == 300                 # 실행은 끝난다
+        summary = (svc.last_estimation or {}).get("정치 블록 표")
+        assert summary and summary["사용"] is False
+        assert "기존 경로" in summary["상태"]
+        assert summary["오류"]
+        assert "실패" in svc.last_gen_meta["정치 블록 표"]
+        # 폴백 경로에서도 모든 문항이 채워진다.
+        assert df["Q2"].notna().all() and df["Q3"].notna().all()
+
+
+# ---------------------------------------------------------------------------
+# 8) 계측 요약·표시
+# ---------------------------------------------------------------------------
+class TestSummaryAndDisplay:
+    def test_format_used(self):
+        text = format_political_block({
+            "사용": True, "셀 수": 9, "시도": 1, "응답자": 300,
+            "블록별 응답자": {"더불어민주당": 118, "국민의힘": 96},
+            "셀 없음 폴백": 0})
+        assert text.startswith("정치 블록 표 사용(9셀, 시도 1회)")
+        assert "응답자 300명" in text
+        assert "더불어민주당 118" in text
+
+    def test_format_fallback(self):
+        text = format_political_block(
+            {"사용": False, "상태": "추출 실패 → 기존 경로(conditional)"})
+        assert text == "정치 블록 표 추출 실패 → 기존 경로(conditional)"
+
+    def test_summary_without_table(self):
+        assert summarize_political_block(None)["사용"] is False
+        summary = summarize_political_block({"used": False, "error": "x" * 500})
+        assert summary["오류"] and len(summary["오류"]) <= 200
+        assert summary["표"] is None
+
+    def test_summary_table_roundtrip_and_size(self):
+        table = make_table()
+        log = {"used": True, "status": "사용", "attempts": 1, "cells": 9,
+               "respondents": 5, "cell_fallback": 0,
+               "block_counts": {"더불어민주당": 5},
+               "party_dist": {c: r["party"] for c, r in table["cells"].items()},
+               "direction": table["direction"], "error": "", "table": table}
+        summary = summarize_political_block(log)
+        assert summary["표"] is not None
+        assert len(json.dumps(summary["표"], ensure_ascii=False)) <= pb.TABLE_JSON_MAX_CHARS
+        # 0인 보기는 저장하지 않는다.
+        assert "국민의힘" not in summary["표"]["cells"]["높음×진보"]["party"]

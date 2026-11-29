@@ -141,8 +141,9 @@ def test_question_type_validation():
 # 전략 레지스트리
 # ----------------------------------------------------------------------------
 def test_default_strategies_registered():
-    assert set(STRATEGY_REGISTRY) == {"learned", "precision", "conditional",
-                                      "elicitation", "open_ended"}
+    # block_joint = 4차 ①-B 정치 블록 공동 추출 (설계 문서 §1.3).
+    assert set(STRATEGY_REGISTRY) == {"learned", "precision", "block_joint",
+                                      "conditional", "elicitation", "open_ended"}
 
 
 class DummyStrategy(GenerationStrategy):
