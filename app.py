@@ -2530,6 +2530,15 @@ def step1():
                                         f"{stats['failed_chunks']}개 구간은 AI 응답을 받지 못해 "
                                         "해당 구간의 문항이 일부 누락될 수 있습니다."
                                     )
+                                if stats.get("likert_without_options", 0):
+                                    _prev_warning = st.session_state[
+                                        "questionnaire_parse_notice"].get("warning") or ""
+                                    st.session_state["questionnaire_parse_notice"]["warning"] = (
+                                        (_prev_warning + " " if _prev_warning else "")
+                                        + f"척도형(리커트) 문항 {stats['likert_without_options']}개의 "
+                                        "원문 보기를 인식하지 못해 기본 5점 보기로 처리했습니다. "
+                                        "원문 척도(4점·7점 등)와 다르면 문항을 확인해 주세요."
+                                    )
                                 st.rerun()
                     except Exception as e:
                         st.error(f"처리 중 오류: {e}")
@@ -2549,6 +2558,12 @@ def step1():
                 )
                 q["options"] = [o.strip() for o in opts_raw.split("\n") if o.strip()]
                 store.set("questions", questions)
+            elif qtype.name == "likert":
+                # 리커트(척도)는 원문 보기를 그대로 보존한다. 4점·7점처럼
+                # 5점이 아닌 척도가 5점으로 바뀌지 않았는지 여기서 확인한다.
+                st.caption(
+                    f"척도 보기(원문 보존 · {qtype.scale_points(q)}점): "
+                    + " / ".join(qtype.options_for(q)))
             # 분기 로직 표시/편집
             branching = st.text_input(
                 "분기 로직 (예: 문3에서 ① 응답 시 문5로 이동)",

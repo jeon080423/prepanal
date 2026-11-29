@@ -21,6 +21,15 @@
       정확 일치에 실패해도 조용히 0이 되지 않고, 매칭 규칙(a)~(d)으로
       복원하거나 unmatched에 질량을 남긴다. 호출부는 strategies.py
       3곳(및 benchmarks 2곳)의 언패킹을 함께 바꿔야 한다.
+
+변경 이력 (4점 척도 파서 수정, 이슈 #28):
+    - LikertType.options_for: 문항에 원문 보기가 있으면 그대로 쓴다.
+      보기 개수 = 척도 점수(4개면 4점, 7개면 7점)이며, 5점이 아닌 척도를
+      고정 LIKERT_OPTIONS(5점)로 덮어쓰지 않는다. 보기가 없는 리커트
+      문항만 5점 고정 보기로 폴백한다(하위 호환).
+    - LikertType.prompt_fragment: 실제 척도(예: "4점 리커트")와 원문
+      보기를 제시한다.
+    - QuestionType.summary_note 신설: 문항 요약에 실제 척도 점수를 표기.
 """
 
 from __future__ import annotations
@@ -93,8 +102,12 @@ class QuestionType(ABC):
 
     # -- 선택 오버라이드 (기본 구현 제공) ------------------------------------
     def options_for(self, q: dict) -> list[str]:
-        """유효 보기 목록 (리커트는 고정 보기)."""
+        """유효 보기 목록 (리커트는 원문 보기 보존 — LikertType 참조)."""
         return [str(o) for o in (q.get("options") or [])]
+
+    def summary_note(self, q: dict) -> str:
+        """문항 요약에 덧붙일 짧은 표기 (예: 리커트 척도 점수). 기본 없음."""
+        return ""
 
     def dist_prompt_fragment(self, q: dict) -> str:
         """분포 추출 프롬프트용 한 줄 (기본 = prompt_fragment)."""
@@ -289,7 +302,7 @@ class MultiChoiceType(QuestionType):
 
 class LikertType(QuestionType):
     name = "likert"
-    label = "5점 리커트"
+    label = "리커트 척도"
     needs_options = False
     is_choice = True
 
@@ -298,12 +311,34 @@ class LikertType(QuestionType):
             return ["문항 내용을 입력하세요."]
         return []
 
+    def scale_options(self, q: dict) -> list[str]:
+        """원문 보기(척도) 목록. 보기가 없을 때만 5점 고정 보기로 폴백."""
+        saved = [str(o).strip() for o in (q.get("options") or []) if str(o).strip()]
+        return saved if len(saved) >= 2 else list(LIKERT_OPTIONS)
+
     def options_for(self, q: dict) -> list[str]:
-        return list(LIKERT_OPTIONS)
+        """유효 보기 = 원문 척도. 보기 개수가 곧 척도 점수다.
+
+        4점 척도 문항을 고정 5점 LIKERT_OPTIONS로 덮어쓰면 원문 보기가
+        사라지고 생성 응답도 5점 척도가 된다. 원문 보기가 있는 문항은
+        그대로 보존하고, 보기가 없는 리커트(직접 추가·구버전 데이터)만
+        기존처럼 5점 고정 보기를 쓴다.
+        """
+        return self.scale_options(q)
+
+    def scale_points(self, q: dict) -> int:
+        """척도 점수(= 보기 개수)."""
+        return len(self.options_for(q))
+
+    def scale_label(self, q: dict) -> str:
+        return f"{self.scale_points(q)}점 리커트"
 
     def prompt_fragment(self, q: dict) -> str:
         return (f"{q['id']}. {q['text']}\n"
-                f"{_options_block(list(LIKERT_OPTIONS), '5점 리커트')}")
+                f"{_options_block(self.options_for(q), self.scale_label(q))}")
+
+    def summary_note(self, q: dict) -> str:
+        return f"{self.scale_points(q)}점"
 
     def parse_response(self, q: dict, raw) -> str:
         return str(raw).strip()
