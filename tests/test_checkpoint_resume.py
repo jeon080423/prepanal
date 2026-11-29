@@ -277,7 +277,8 @@ def test_resume_after_session_loss_makes_no_llm_calls(mixed_questions,
     체크포인트에 함께 실린 응답 캐시로 완료 배치가 전부 적중해야 한다.
     """
     n, batch_size, seed = 12, 4, 42
-    df_full = GenerationService().generate_responses(
+    svc_full = GenerationService()
+    df_full = svc_full.generate_responses(
         mixed_questions, persona_dims, n,
         **_run_kwargs(mixed_questions, persona_dims, n, seed=seed,
                       batch_size=batch_size, learned=learned, cache={}))
@@ -313,6 +314,10 @@ def test_resume_after_session_loss_makes_no_llm_calls(mixed_questions,
     assert info["cache_misses"] == 0
     assert info["cache_covered"] is True
     assert "캐시 미커버" not in svc2.last_gen_meta["이어서 진행"]
+    # 재생성 적중은 분기 메타·누적 로그까지 한 번에 돌린 실행과 같게 만든다
+    # (상한/블록 로그는 replay가 다시 쌓아 올린다). 추정 확률 평균은 설계상
+    # 재개 뒤 새로 돈 배치만 합산하므로(이중 집계 방지) 여기서 비교하지 않는다.
+    assert svc2.last_branch_meta == svc_full.last_branch_meta
 
 
 def test_resume_cache_survives_durable_roundtrip(mixed_questions,
