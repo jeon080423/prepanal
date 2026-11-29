@@ -27,6 +27,7 @@ from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, IDEOLOGY_SOURCE,
 from .persona import (attach_political_axes, load_nemotron_extract,
                       sample_nemotron_personas, sample_persona,
                       sample_political_axes_pair, sample_political_interest)
+from .party_balance import (format_party_balance, summarize_party_balance)
 from .question_types import get_question_type
 from .reserve_cap import summarize_cap_log
 from .strategies import (GenerationContext, get_strategy, select_strategy)
@@ -1167,10 +1168,21 @@ class GenerationService:
         _cap_log = getattr(ctx, "cap_log", None) or []
         if _cap_log:
             self.last_estimation["상한 적용"] = summarize_cap_log(_cap_log)
+        # 4차 ①-A: 정당 지지 문항의 셀 단위 군소정당 상한 계측.
+        # 정당 문항이 없는 프로젝트(680·일반 조사)는 트래커가 없어 키를 넣지 않는다.
+        _party_balancers = getattr(ctx, "party_balancers", None) or {}
+        if _party_balancers:
+            self.last_estimation["군소 상한"] = summarize_party_balance(
+                _party_balancers)
         self.last_execution = _read_execution_info()
 
         self.last_gen_meta = self._build_gen_meta(
             persona_source, nemotron_meta)
+        # 4차 ①-A: 군소 상한 계측을 생성 기록에도 한 줄로 남긴다
+        # (app.py metric은 문대리 3줄 — format_party_balance를 metric으로 표시).
+        if _party_balancers:
+            self.last_gen_meta["군소 상한"] = format_party_balance(
+                self.last_estimation.get("군소 상한"))
         # C2 (T3-4): 정치 관심도 축의 근거 출처를 결과 메타에 남긴다.
         self.last_gen_meta["정치 관심도 근거"] = POLITICAL_INTEREST_SOURCE
         # C3: 교차쿼터 축 부여 결과 (계약 C1의 axes_info). 수동 모드에서는
