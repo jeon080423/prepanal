@@ -349,16 +349,24 @@ class TestPartyBalanceWiring:
         assert len(ctx.party_balance_log) == 5
 
     def test_non_party_question_is_untouched(self):
+        """비정당 문항(여기서는 순수 유보만 있는 견제 문항)은 군소 상한 대상이 아니다.
+
+        주의: 683/684 Q1의 복합 라벨은 4차 ②에서 *유보 상한* 대상이 된다
+        (군소 상한과는 다른 축 — tests/test_reserve_cap_composite.py 참고).
+        """
         personas = [{"political_interest": "높음", "political_ideology": "진보"}]
-        row = {"Q1": {"잘하고 있다": 0.4, "잘못하고 있다": 0.4,
-                      "어느 쪽도 아니다 / 잘 모르겠다(의견 유보)": 0.2}}
+        holdout = "잘 모르겠다(의견 유보)"
+        row = {"Q3": {"현 정부를 지원하기 위해 여당 후보가 많이 당선돼야 한다": 0.4,
+                      "현 정부를 견제하기 위해 야당 후보가 많이 당선돼야 한다": 0.6}}
         ctx = GenerationContext(provider_id="gemini", model="dummy",
                                 generate_fn=_dist_stub(row, 1))
         DistributionElicitationStrategy().generate(
-            ctx, [JOB_Q], personas, random.Random(1))
+            ctx, [CONTEST_Q], personas, random.Random(1))
         assert getattr(ctx, "party_balancers", None) is None
-        est = ctx.batch_estimates[0]["Q1"]
-        assert est["어느 쪽도 아니다 / 잘 모르겠다(의견 유보)"] == pytest.approx(0.2)
+        est = ctx.batch_estimates[0]["Q3"]
+        assert est[holdout] == pytest.approx(0.0)
+        assert est["현 정부를 견제하기 위해 야당 후보가 많이 당선돼야 한다"] == \
+            pytest.approx(0.6)
 
     def test_accumulation_across_calls(self):
         """배치마다 5명씩 — 호출 사이에 셀 누적이 유지된다."""

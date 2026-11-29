@@ -421,11 +421,17 @@ class TestWiringOnRealQuestionnaires:
         assert out[NO_PARTY_RESERVE] == pytest.approx(0.75)
         assert log and log[-1]["reason"] == "only_nonopinion_substantive"
 
-    def test_684_q1_low_interest_is_untouched(self):
-        _, out, info, _ = self._info(
+    def test_684_q1_low_interest_is_capped_by_composite_tier(self):
+        """4차 ② 이후 계약: Q1의 복합 라벨('어느 쪽도 아니다 / 잘 모르겠다')은
+        전 관심도 복합 상한 대상이다 — 낮음은 0.20(C3 순수 유보와 같은 값).
+        (C3 당시에는 실질 비의견으로 분류돼 상한이 걸리지 않았다.)"""
+        _, out, info, log = self._info(
             self._q("Q1", Q684["Q1"]), [0.20, 0.25, 0.55], "낮음")
-        assert info["capped"] is False
-        assert out[JOB_NEITHER_RESERVE] == pytest.approx(0.55)
+        assert info["capped"] is True
+        assert info["capped_kind"] == "composite"
+        assert out[JOB_NEITHER_RESERVE] == pytest.approx(0.20)
+        assert out[JOB_APPROVE] / out[JOB_DISAPPROVE] == pytest.approx(0.20 / 0.25)
+        assert log and log[-1]["capped_kind"] == "composite"
 
     def test_684_q3_low_interest_is_capped_at_level_cap(self):
         _, out, info, _ = self._info(
