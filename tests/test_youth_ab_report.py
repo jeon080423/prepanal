@@ -75,11 +75,18 @@ def test_preregistered_thresholds_match_design():
     assert ab.AMBIGUOUS_TIE_PCT == 5.0
     assert ab.ORDER_RULE_IDS == ("D4", "D5", "D6")
     assert ab.ORDER_MIN_HITS == 2
+    # 장면 2단계 고유선·60명 미리보기 (설계 §4.2·§4.3)
+    assert ab.SCENE_ARMS == ("SA",)
+    assert ab.BOTTLENECK_TAIL_DELTA_MIN == 5.0
+    assert ab.BOTTLENECK_Q_MAE_DELTA_MIN == 3.0
+    assert ab.PREVIEW_MAE_MAX == 5.0
+    assert ab.PREVIEW_TVD_MAX == 13.5
+    assert ab.PREVIEW_TOP_MATCH_MIN == 4
 
 
 def test_arm_order_and_defaults():
-    assert ab.ARMS_ORDER == ("off", "A", "B", "C")
-    assert ab.INTERVENTION_ORDER == ("A", "B", "C")
+    assert ab.ARMS_ORDER == ("off", "A", "B", "C", "SA")
+    assert ab.INTERVENTION_ORDER == ("A", "B", "C", "SA")
     assert ab.DEFAULT_SAFE_QUESTIONS == "Q4,Q5"
     assert ab.DEFAULT_NEG_QUESTIONS == "Q1,Q2"
 
@@ -87,9 +94,20 @@ def test_arm_order_and_defaults():
 # ---------------------------------------------------------------------------
 # 입력 검증
 # ---------------------------------------------------------------------------
-def test_parse_arm_args_requires_off():
+def test_parse_arm_args_allows_missing_off():
+    """기준선은 `--baseline`으로 지정할 수 있으므로 off는 필수가 아니다(2단계 A/B)."""
+    arms = ab.parse_arm_args(["A=a.csv", "SA=sa.csv"])
+    assert set(arms) == {"A", "SA"}
+    assert ab.resolve_baseline(arms) == "A"      # off 없으면 ARMS_ORDER상 첫 조
+    assert ab.resolve_baseline(arms, "A") == "A"
+
+
+def test_resolve_baseline_prefers_off_then_first_arm():
+    arms = ab.parse_arm_args(["off=o.csv", "A=a.csv", "SA=sa.csv"])
+    assert ab.resolve_baseline(arms) == "off"
+    assert ab.resolve_baseline(arms, "A") == "A"
     with pytest.raises(ValueError):
-        ab.parse_arm_args(["A=a.csv", "B=b.csv"])
+        ab.resolve_baseline(arms, "C")         # --arms에 없는 기준선
 
 
 def test_parse_arm_args_rejects_unknown_and_duplicate():
@@ -155,12 +173,17 @@ def test_arm_metrics_mae_against_targets():
 # §5.5 판정·선택
 # ---------------------------------------------------------------------------
 def _metrics(name, *, T, M, SD, neg1=10.0, neg2=10.0, min_use=10.0,
-             max_share=40.0, mae_q4=5.0, mae_q5=5.0, direction=None):
+             max_share=40.0, mae_q4=5.0, mae_q5=5.0, direction=None,
+             mae_q=None, avg_mae=None, avg_tvd=None, top_hits=None,
+             top_total=0):
     return {
         "조": name, "행 수": 60, "T": T, "M": M, "SD_top": SD,
         "부정합": {"Q1": neg1, "Q2": neg2},
         "최소 사용률": min_use, "최대 집중": max_share,
         "MAE_safe": {"Q4": mae_q4, "Q5": mae_q5},
+        "MAE_q": dict(mae_q or {}),
+        "평균 MAE": avg_mae, "평균 TVD": avg_tvd,
+        "1순위 일치": {"일치": top_hits, "판정": top_total},
         "방향 by id": direction or {},
     }
 
@@ -309,3 +332,91 @@ def test_meta_label_mismatch_is_warned(tmp_path):
     report = ab.build_report(files, QUESTIONS, None, ["Q4"], ["Q1", "Q2"],
                              metas, label="t")
     assert any("라벨링" in w for w in report["경고"])
+
+
+# ---------------------------------------------------------------------------
+# T-S10 — 장면 2단계 조(SA) 인식·`--baseline`·병목선 (이슈 #34)
+# 수치는 전부 가짜다.
+# ---------------------------------------------------------------------------
+def test_sa_arm_is_recognized_and_judged_against_a_baseline():
+    base = _metrics("A", T=22.0, M=52.0, SD=2.5,
+                    neg1=23.0, neg2=31.0, mae_q={"Q1": 9.5, "Q2": 11.0},
+                    direction=_direction({"D4", "D5"}))
+    sa = _metrics("SA", T=34.0, M=47.0, SD=3.5,
+                  neg1=6.0, neg2=8.0, mae_q={"Q1": 5.0, "Q2": 6.5},
+                  avg_mae=4.2, avg_tvd=8.4, top_hits=4, top_total=5,
+                  direction=_direction({"D4", "D5"}))
+    j = ab.judge_arm(sa, base, ["Q4", "Q5"], ["Q1", "Q2"], scene_mode=True)
+    assert j["병목선 대상"] is True
+    # (d) 부정 합 평균 감소 = ((6-23)+(8-31))/2 = -20.0 ≤ -5.0
+    assert j["부정 합 평균 변화"] == pytest.approx(-20.0)
+    assert j["병목선 d"] is True
+    # (e) Q1 또는 Q2 MAE가 -3.0 이상 감소
+    assert j["병목선 e"] is True
+    assert j["병목선"] is True
+    assert j["미리보기"] is True
+    assert j["채택"] is True
+
+
+def test_bottleneck_only_failure_blocks_adoption_not_safety():
+    base = _metrics("A", T=22.0, M=52.0, SD=2.5,
+                    neg1=23.0, neg2=31.0, mae_q={"Q1": 9.5, "Q2": 11.0},
+                    direction=_direction({"D4", "D5"}))
+    # 꼬리가 거의 안 줄고 MAE도 그대로 — 병목선 (d)(e) 탈락
+    sa = _metrics("SA", T=33.0, M=49.0, SD=3.0,
+                  neg1=21.0, neg2=30.0, mae_q={"Q1": 9.0, "Q2": 10.5},
+                  avg_mae=7.5, avg_tvd=13.0, top_hits=4, top_total=5,
+                  direction=_direction({"D4", "D5"}))
+    j = ab.judge_arm(sa, base, ["Q4", "Q5"], ["Q1", "Q2"], scene_mode=True)
+    assert j["안전선"] is True
+    assert j["병목선"] is False
+    assert j["채택"] is False
+
+
+def test_non_scene_arm_has_no_bottleneck_judgement():
+    base = _metrics("off", T=20.0, M=50.0, SD=2.0)
+    arm = _metrics("A", T=40.0, M=40.0, SD=4.0,
+                   direction=_direction({"D4", "D5"}))
+    j = ab.judge_arm(arm, base, ["Q4", "Q5"], ["Q1", "Q2"])
+    assert j["병목선 대상"] is False
+    assert j["병목선"] is None
+    assert j["미리보기"] is None
+    assert j["채택"] is True
+
+
+def test_bottleneck_unjudged_without_targets_is_not_a_failure():
+    base = _metrics("A", T=22.0, M=52.0, SD=2.5, neg1=12.0, neg2=14.0)
+    # (d)만 충족(꼬리 감소), (e)는 기준값이 없어 판정 불가 → 탈락 사유 아님
+    sa = _metrics("SA", T=34.0, M=47.0, SD=3.5, neg1=5.0, neg2=6.0,
+                  direction=_direction({"D4", "D5"}))
+    j = ab.judge_arm(sa, base, ["Q4", "Q5"], ["Q1", "Q2"], scene_mode=True)
+    assert j["병목선 e"] is None       # 기준값 없음 → 판정 불가
+    assert j["미리보기"] is None
+    assert j["병목선"] is True          # (d)는 표본 분포만으로 판정된다
+    assert j["채택"] is True
+
+
+def test_report_uses_baseline_arm_and_marks_bottleneck(tmp_path):
+    rows_a = [_row(Q4_OPTS[0], Q4_OPTS[0], Q4_OPTS[0]) for _ in range(4)]
+    rows_sa = [_row(Q4_OPTS[3], Q4_OPTS[3], Q4_OPTS[2]) for _ in range(4)]
+    files = {"A": _write_csv(tmp_path / "A.csv", rows_a),
+             "SA": _write_csv(tmp_path / "SA.csv", rows_sa)}
+    report = ab.build_report(files, QUESTIONS, None, ["Q4"], ["Q1", "Q2"], {},
+                             label="t", baseline="A")
+    assert report["기준선"] == "A"
+    assert set(report["지표"]) == {"A", "SA"}
+    assert [j["조"] for j in report["판정"]] == ["SA"]
+    sa_judgement = report["판정"][0]
+    assert sa_judgement["병목선 대상"] is True
+    md = ab.write_markdown(report, tmp_path / "out" / "r.md")
+    text = md.read_text(encoding="utf-8")
+    assert "기준선: A" in text
+    assert "장면 2단계 고유선" in text
+
+
+def test_baseline_not_in_arms_raises(tmp_path):
+    files = {"A": _write_csv(tmp_path / "A.csv",
+                             [_row(Q4_OPTS[0], Q4_OPTS[0], Q4_OPTS[0])])}
+    with pytest.raises(ValueError):
+        ab.build_report(files, QUESTIONS, None, ["Q4"], ["Q1", "Q2"], {},
+                        label="t", baseline="off")

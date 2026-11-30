@@ -22,6 +22,13 @@
     C  A + B + 장면 근거        (M4·개인차를 가장 직접 겨냥)
 
 `off`는 기준선(현행)이며 블록이 비어 있다.
+
+장면 생성 2단계 (이슈 #34)
+    `SA`는 A 블록을 **한 글자도 고치지 않고** 유지한 채, 분포추출 전에
+    그 학생의 하루 장면을 LLM으로 1단계 생성해 프로필에 붙이고
+    (`YOUTH_PROMPT_SCENE_GEN`·`build_scene_prompt`), 2단계 프롬프트에
+    "장면은 이 학생의 구체적 경험이므로 근거로 삼아도 된다"는 화해 문구를
+    1줄 더한다(`YOUTH_PROMPT_SCENE_USE`). 장면은 배치 1콜이며 rng를 쓰지 않는다.
 """
 
 from __future__ import annotations
@@ -65,6 +72,61 @@ YOUTH_PROMPT_C_SCENE = """[청소년 모드 — 장면 근거]
 - 그 장면을 근거로 문항마다 분포를 만드세요. 근거 없이 '요즘 청소년은 대체로 이렇다'는 일반 인상으로 채우지 마세요."""
 
 
+# ---------------------------------------------------------------------------
+# 장면 생성 2단계 (이슈 #34) — 1단계 장면 작성 원칙
+# ---------------------------------------------------------------------------
+# 1단계 출력은 **분포가 아니라 경험 서술**이다. 확률·보기 이름·문항 번호를
+# 쓰지 않게 하고, 큰 사건 창작과 "장면 = 답" 누설을 원칙으로 막는다.
+# 문구는 숫자 0건·보기 라벨 0건 (기존 A/B/C와 같은 누설 가드, T-S2).
+YOUTH_PROMPT_SCENE_GEN = """당신은 한국 초·중·고 학생의 하루를 짧게 적는 조사 보조자입니다.
+아래 각 학생 프로필에 대해, 그 학생이 최근 겪었을 법한 하루를 두세 문장으로 적으세요.
+
+[작성 원칙]
+- 프로필의 학교급·학년·지역·가족유형·학업성적·경제적 수준을 그 학생의 생활 조건으로 반영하세요. 초등학생과 고등학생은 등하교·수업·방과후·저녁 시간의 구조가 다릅니다.
+- 가정에서 가족이 그 학생의 말을 어떻게 듣고 어떤 말투로 대하는지, 학교에서 교사와 친구가 어떻게 대하는지, 온라인에서 어떤 말을 주고받는지를 일상적인 수준으로 담으세요.
+- 큰 사건·사고·질병·이혼·전학 같은 일을 지어내지 마세요. 대부분의 학생에게는 특별한 일 없이 지나가는 하루가 흔합니다.
+- 프로필에 없는 직업·질병·사건·형제 수를 만들지 마세요.
+- 이 학생이 설문 문항에 무엇을 답할지, 어떤 보기를 고를지는 쓰지 마세요. 경험과 상황만 적으세요.
+- 장면은 두세 문장으로 짧게 쓰세요.
+
+[출력 형식]
+JSON 배열로만 출력하세요. 학생 수와 같은 수의 객체를 프로필 순서대로:
+[{"장면": "..."}, ...]"""
+
+# 2단계 추가분 — A 블록 뒤에 붙는 화해 문구 1블록.
+# A의 "프로필에 없는 집단 사정을 전제하지 말 것"은 **집단 평균을 상상해
+# 넣지 말라**는 뜻이고, 장면은 이 학생 개인의 경험이므로 근거로 써도 된다.
+YOUTH_PROMPT_SCENE_USE = """[청소년 모드 — 장면 근거 사용]
+- 각 프로필 아래에 그 학생의 하루 장면이 붙어 있습니다. 문항마다 그 장면에 적힌 이 학생의 경험을 먼저 확인하고, 그 경험에 맞는 분포를 만드세요.
+- 장면은 이 프로필에서 도출한 이 학생 개인의 구체적 경험이므로 근거로 삼아도 됩니다. 앞에서 '프로필에 없는 집단 사정을 미리 전제하지 말라'고 한 것은 집단 평균을 상상해 넣지 말라는 뜻입니다.
+- 장면에 드러난 경험이 문항마다 다르면 분포도 달라야 합니다. 장면과 상관없이 '요즘 청소년은 대체로'라는 일반 인상으로 채우지 마세요."""
+
+# 2단계(장면 생성)를 쓰는 변형 — 이 변형에서만 장면 호출·'장면' 열이 붙는다.
+YOUTH_SCENE_VARIANTS: frozenset[str] = frozenset({"SA"})
+
+# 장면 1건 길이 상한 (설계 §2.1 — 2~3문장).
+YOUTH_SCENE_MAX_CHARS = 240
+
+# 장면 본문에 들어가면 형식 위반인 토큰. 1단계 출력은 분포가 아니라
+# 경험 서술이므로 보기 라벨·확률·판정 용어가 섞이면 누설이다.
+YOUTH_SCENE_FORBIDDEN_TOKENS: tuple[str, ...] = (
+    "실측", "정답", "목표", "비율", "확률", "갤럽", "홀드아웃",
+    "매우 존중", "전혀 존중받지", "존중받는 편", "존중받지 못하는 편",
+)
+
+# 1단계 프로필 줄에 명시하는 축 (학교급·학년을 반드시 포함 — T-S9).
+SCENE_PROFILE_LABELS: tuple[tuple[str, str], ...] = (
+    ("학교급", "학교급"),
+    ("학년", "학년"),
+    ("성별", "성별"),
+    ("지역", "지역"),
+    ("가족유형", "가족유형"),
+    ("학업성적", "학업성적"),
+    ("경제수준", "경제적 수준"),
+    ("고교유형", "고교유형"),
+)
+
+
 def _join(*parts: str) -> str:
     """블록 조각을 빈 줄 하나로 잇는다 (부착 위치와 같은 규칙)."""
     return "\n\n".join(p.strip() for p in parts if p and p.strip())
@@ -77,6 +139,8 @@ YOUTH_PROMPT_BLOCKS: dict[str, str] = {
     "B": _join(YOUTH_PROMPT_SHARED, YOUTH_PROMPT_B),
     "C": _join(YOUTH_PROMPT_SHARED, YOUTH_PROMPT_A, YOUTH_PROMPT_B,
                YOUTH_PROMPT_C_SCENE),
+    # 2단계(#34): A 블록은 문자 그대로 유지 + 장면 근거 사용 1블록만 추가.
+    "SA": _join(YOUTH_PROMPT_SHARED, YOUTH_PROMPT_A, YOUTH_PROMPT_SCENE_USE),
 }
 
 # 유효한 변형 이름 (선택 UI·검증이 같은 순서를 쓴다).
@@ -114,3 +178,71 @@ def youth_prompt_block(variant) -> str:
 def is_experimental_youth_variant(variant) -> bool:
     """기준선(off)이 아닌 실험 변형인가 (화면 캡션·메타 표기용)."""
     return normalize_youth_prompt_variant(variant) != YOUTH_PROMPT_VARIANT_OFF
+
+
+def is_scene_variant(variant) -> bool:
+    """장면 생성 2단계를 쓰는 변형인가 (1단계 호출·'장면' 열·2단계 메타)."""
+    return normalize_youth_prompt_variant(variant) in YOUTH_SCENE_VARIANTS
+
+
+def _family_label(value) -> str:
+    """가족유형 축 값을 문장형 표기로 (youth_persona와 같은 표기를 쓴다)."""
+    text = str(value or "")
+    # youth_persona를 import하면 순수 데이터 모듈끼리 결합되므로 표기만 복제한다.
+    return {"양부모": "양부모가정", "한부모": "한부모가정",
+            "조손": "조손가정", "기타": "기타 가족형태"}.get(text, text)
+
+
+def _scene_profile_line(index: int, persona: dict) -> str:
+    """1단계 프롬프트의 프로필 1줄 — 학교급·학년을 라벨과 함께 명시한다."""
+    persona = persona or {}
+    parts: list[str] = []
+    for dim, label in SCENE_PROFILE_LABELS:
+        value = persona.get(dim)
+        if value is None or str(value).strip() == "":
+            continue
+        text = _family_label(value) if dim == "가족유형" else str(value).strip()
+        parts.append(f"{label}: {text}")
+    return f"{index}. " + " / ".join(parts)
+
+
+def build_scene_prompt(personas: list[dict]) -> str:
+    """1단계 장면 생성 프롬프트 — 배치(5명)분을 한 번에 요청한다 (이슈 #34).
+
+    프로필 줄은 `학교급: … / 학년: …`처럼 축 이름을 붙여 적는다. 프로필
+    텍스트 한 줄만 주면 학교급 축이 장면에서 약해지므로, 장면의 필수
+    조건으로 명시한다(설계 §3.2).
+    """
+    lines = [_scene_profile_line(i + 1, p) for i, p in enumerate(personas or [])]
+    return f"{YOUTH_PROMPT_SCENE_GEN}\n\n[학생 프로필]\n" + "\n".join(lines)
+
+
+def validate_scenes(parsed, expected: int) -> list[str]:
+    """1단계 응답 검증 — 개수·형식·빈 값·길이·금지어. 위반은 ValueError.
+
+    호출부(`_attach_youth_scenes`)는 이 함수를 `_call_with_retry`의 check로
+    넘겨 형식 위반 시 재시도하게 하고, 3회 실패면 예외로 실행을 멈춘다
+    (조용한 폴백 없음 — 폴백하면 그 조가 A와 같은 분포가 되어 라벨이 오염된다).
+    """
+    if not isinstance(parsed, list):
+        raise ValueError("장면 응답이 배열이 아닙니다.")
+    if len(parsed) != expected:
+        raise ValueError(
+            f"장면 개수가 프로필 수와 다릅니다 ({len(parsed)} != {expected}).")
+    scenes: list[str] = []
+    for idx, item in enumerate(parsed, start=1):
+        if not isinstance(item, dict):
+            raise ValueError(f"{idx}번째 장면이 객체가 아닙니다.")
+        text = str(item.get("장면") or "").strip()
+        if not text:
+            raise ValueError(f"{idx}번째 장면이 비어 있습니다.")
+        if len(text) > YOUTH_SCENE_MAX_CHARS:
+            raise ValueError(
+                f"{idx}번째 장면이 {len(text)}자로 상한 "
+                f"{YOUTH_SCENE_MAX_CHARS}자를 넘었습니다.")
+        hits = [tok for tok in YOUTH_SCENE_FORBIDDEN_TOKENS if tok in text]
+        if hits:
+            raise ValueError(
+                f"{idx}번째 장면에 금지 표현이 있습니다: {', '.join(hits)}")
+        scenes.append(text)
+    return scenes
