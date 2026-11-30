@@ -26,6 +26,7 @@ from config import (AGE_BANDS, APP_TITLE, DEFAULT_PERSONA, DISCLAIMER,
                     NEMOTRON_EXTRACT_VERSION, NEMOTRON_FACETS,
                     NEMOTRON_FACET_LABELS, NEMOTRON_PROVINCES, PERSONA_SOURCES,
                     PROVIDER_SPECS, REGION_MAP, SAMPLE_XLSX_PATH,
+                    YOUTH_PROMPT_VARIANT_YOUTH_DEFAULT,
                     YOUTH_PROMPT_VARIANTS, YOUTH_SOURCE_NOTE)
 from core.youth_prompt import (YOUTH_PROMPT_VARIANT_NAMES,
                                normalize_youth_prompt_variant)
@@ -398,31 +399,46 @@ def _generation_inputs() -> tuple[str, str, dict | None]:
 # ---------------------------------------------------------------------------
 # 청소년 프롬프트 변형 (이슈 #32) — 라이브 A/B 실행 경로
 # ---------------------------------------------------------------------------
-def resolve_youth_prompt_variant(respondent_mode: str) -> tuple[str, str]:
-    """`?ypv=` 쿼리 파라미터로 청소년 프롬프트 변형을 고른다 (이슈 #32).
+def _resolve_variant_value(raw, respondent_mode: str) -> tuple[str, str, bool]:
+    """`?ypv=` 값과 응답자 모드로 (variant, 경고문, 기본값여부)을 정한다 (#62).
 
-    Returns:
-        (variant, 경고문) — variant는 'off'·'A'·'B'·'C'. 경고문은 모르는
-        값이 왔을 때만 비어있지 않다(조용히 다른 조로 도는 것을 막는다).
-
-    청소년 모드에서만 유효하다. 성인 모드에서 값이 왔으면 무시하고
-    off를 쓰며, 이때도 경고를 남긴다(적용되지 않았다고 알린다).
-    쿼리 파라미터가 없는 기본 동작은 off다.
+    청소년 모드에서 파라미터가 없으면 `SA`(v8 2단계)가 기본이다 — v8 300명
+    비교에서 가장 좋은 조로 확정됐다(#56). 성인 모드의 기본은 여전히 `off`이고,
+    `?ypv=` 명시 값은 기존과 똑같이 그 값을 쓴다(오버라이드 유지).
     """
-    raw = st.query_params.get("ypv")
-    if isinstance(raw, (list, tuple)):
-        raw = raw[0] if raw else None
+    defaulted = raw is None or str(raw).strip() == ""
     try:
         variant = normalize_youth_prompt_variant(raw)
     except ValueError:
         return "off", (
             f"?ypv= 값 {raw!r}을(를) 알 수 없어 기준선(off)으로 실행합니다 "
-            f"(허용: {', '.join(YOUTH_PROMPT_VARIANT_NAMES)}).")
+            f"(허용: {', '.join(YOUTH_PROMPT_VARIANT_NAMES)})."), False
     if respondent_mode != "youth" and variant != "off":
         return "off", (
             f"?ypv={variant}는 청소년 모드에서만 적용됩니다 — "
-            "이 실행은 성인 모드이므로 기준선(off)으로 실행합니다.")
-    return variant, ""
+            "이 실행은 성인 모드이므로 기준선(off)으로 실행합니다."), False
+    if respondent_mode == "youth" and defaulted:
+        return YOUTH_PROMPT_VARIANT_YOUTH_DEFAULT, "", True
+    return variant, "", False
+
+
+def resolve_youth_prompt_variant(respondent_mode: str) -> tuple[str, str, bool]:
+    """`?ypv=` 쿼리 파라미터로 청소년 프롬프트 변형을 고른다 (이슈 #32·#62).
+
+    Returns:
+        (variant, 경고문, 기본값여부) — variant는 'off'·'A'·'B'·'C'·'SA'·'S'.
+        경고문은 모르는 값이 왔거나 성인 모드에서 값이 왔을 때만 비어있지 않다
+        (조용히 다른 조로 도는 것을 막는다). 기본값여부는 `?ypv=` 없이 청소년
+        모드 기본값(SA)으로 잡혔을 때 True다(4단계 캡션의 '(표준)' 표기).
+
+    청소년 모드에서 파라미터가 없으면 SA(v8 2단계)가 기본이고, 성인 모드는
+    off 그대로다. 청소년 모드 밖에서 값이 왔으면 무시하고 off를 쓰며 이때도
+    경고를 남긴다(적용되지 않았다고 알린다).
+    """
+    raw = st.query_params.get("ypv")
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else None
+    return _resolve_variant_value(raw, respondent_mode)
 
 
 def _persona_configured() -> bool:
@@ -3385,17 +3401,18 @@ def step4():
             "청소년 모드로 생성합니다 — 정치 축·유보 상한·앵커 조건부 추출 "
             "없이 구조화 프로필만 씁니다. 내부 검증 전용입니다."
         )
-    # 청소년 프롬프트 변형 (#32): 라이브 A/B는 ?ypv=off|A|B|C 쿼리
-    # 파라미터로 조를 고른다. 기본값 off라 일반 실행은 현행과 같다.
-    _youth_variant, _variant_warning = resolve_youth_prompt_variant(
-        _respondent_mode)
+    # 청소년 프롬프트 변형 (#32·#62): 라이브 A/B는 ?ypv=off|A|B|C|SA|S 쿼리
+    # 파라미터로 조를 고른다. 파라미터가 없으면 청소년 모드는 SA(v8 2단계),
+    # 성인 모드는 off다.
+    _youth_variant, _variant_warning, _variant_is_default = (
+        resolve_youth_prompt_variant(_respondent_mode))
     if _variant_warning:
         st.warning(_variant_warning)
     if _youth_variant != "off":
         st.caption(
             "청소년 프롬프트 변형: "
             f"{_youth_variant} · {YOUTH_PROMPT_VARIANTS.get(_youth_variant, '')}"
-            " (실험 — A/B 실행 전용)")
+            + (" (표준)" if _variant_is_default else " (실험 — A/B 실행 전용)"))
 
     n = st.number_input(
         f"생성할 응답자 수 (최대 {MAX_RESPONDENTS}명)",
