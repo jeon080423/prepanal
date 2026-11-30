@@ -64,8 +64,9 @@ from core.youth_prompt import (YOUTH_PROMPT_A, YOUTH_PROMPT_BLOCKS,
                                YOUTH_SCENE_FRICTION_PERIOD,
                                YOUTH_SCENE_MAX_CHARS, build_scene_prompt,
                                is_scene_variant, normalize_youth_prompt_variant,
-                               scene_friction_block, scene_friction_slot,
-                               scene_gen_text, validate_scenes,
+                               scene_friction_block, scene_friction_plan,
+                               scene_friction_slot, scene_gen_text,
+                               scene_school_level, validate_scenes,
                                youth_prompt_block)
 
 # ----------------------------------------------------------------------------
@@ -821,10 +822,11 @@ def test_scene_prompt_assigns_friction_by_batch_rule():
     assert "흔한 일이 아닙니다" in text
     assert "[묶음 내 마찰 배정]" in text
     assert "배정에서 빠진 학생" in text
-    # 강도: 가벼운 잔소리·짧은 다툼 수준으로 낮춘다.
-    assert "가벼운 잔소리" in text
-    assert "짧은 다툼" in text
-    assert "공격적인 언행으로 키우지 마세요" in text
+    # 강도: 가벼운 잔소리·짧은 다툼 수준으로 낮춘다(#50에서 빈도 표현 허용).
+    assert "강도는 가볍게" in text
+    assert "잔소리" in text
+    assert "사소한 다툼" in text
+    assert "공격적인 언행이나 모욕으로 키우지 마세요" in text
     # #36의 과보정 문구(전원 마찰 유도)는 사라진다.
     assert "흔한 경험입니다" not in text
     assert "빼지 마세요" not in text
@@ -922,7 +924,7 @@ def test_friction_block_names_one_student_and_leaves_others_calm():
     ordinal = YOUTH_SCENE_FRICTION_ORDINALS[scene_friction_slot(0, 5) - 1]
     assert f"{ordinal} 번째 학생 한 명에게만" in block
     assert "나머지 학생의 장면에는 마찰·갈등·언성을 넣지 말고" in block
-    assert "한 문장 이내" in block
+    assert "한두 문장 안에서" in block
     assert "공격적인 언행이나 모욕으로 키우지 마세요" in block
     # 숫자는 쓰지 않는다(프롬프트 누설 가드·프로필 줄 탐지 보호).
     assert re.findall(r"\d", block) == []
@@ -959,9 +961,10 @@ def test_generation_path_passes_batch_index_to_scene_prompt():
     first, second, third = llm.scene_prompts
     assert all("[묶음 내 마찰 배정]" in p for p in (first, second, third))
     assert len({first, second, third}) == 3
-    assert "두 번째 학생 한 명에게만" in first       # 묶음 0 → 두 번째
+    # 배정이 있는 묶음은 한 명을 학교급과 함께 지목한다(#50 — 학교급 배분).
+    assert "번째 학생(" in first and "한 명에게만" in first
     assert "마찰을 넣지 마세요" in second            # 묶음 1 → 배정 없음
-    assert "세 번째 학생 한 명에게만" in third       # 묶음 2 → 세 번째
+    assert "번째 학생(" in third and "한 명에게만" in third
     assert "장면" in df.columns
 
 
@@ -1041,9 +1044,8 @@ def test_scene_prompt_presses_middle_school_axis_and_relieves_high_school():
     assert "하루를 물어보고 말을 꺼내면 들어주며" in text_mid
     assert "달래 주고 함께 방법을 찾아 주는 편입니다" in text_mid
 
-    # 고등 — 가족의 배려가 남는다(긍정 서술, #48). 학교 축은 성적·진학 중심 유지.
-    assert "한 사람의 인격으로 대해 주고" in text_high
-    assert "먼저 알아봐 주고 챙겨 주며" in text_high
+    # 고등 — 가족의 배려가 남는다(#50에서 한 단계 낮춘 서술). 학교 축은 성적·진학 중심 유지.
+    assert "꼭 필요할 때는 부모가 그 학생의 이야기를 들어주고 챙겨 주는" in text_high
     assert "교사가 성적과 진학을 앞세워 지시하고" in text_high
 
 
@@ -1051,7 +1053,7 @@ def test_scene_prompt_presses_middle_school_axis_and_relieves_high_school():
 # 고등 부정 프레임 제거 + 상위 보기 상향 + 온라인 순서 보정 (이슈 #48, `SA` v7) — T-S25
 # ===========================================================================
 def test_scene_prompt_uses_positive_framing_and_raises_top_option():
-    """T-S25 — 고등은 긍정 서술만, 장면은 인정받는 경험을 담고, 초등 온라인을 올린다."""
+    """T-S25 — (#50에서 원칙을 가정 한정으로 좁혔다.) 고등은 부정 어휘 없이 차분하게."""
     text = YOUTH_PROMPT_SCENE_GEN
     text_ele = text.split("- 초등학교:", 1)[1].split("- 중학교:", 1)[0]
     text_mid = text.split("- 중학교:", 1)[1].split("- 고등학교:", 1)[0]
@@ -1060,16 +1062,17 @@ def test_scene_prompt_uses_positive_framing_and_raises_top_option():
     # 부정 어휘 0건 — 고등 과냉 완화를 긍정 서술만으로 한다.
     for negative in ("무시", "함부로", "말을 끊"):
         assert negative not in text
-    # 대신 긍정 서술이 들어간다 — 원칙과 고등 가정.
-    assert "한 사람의 인격으로 대해 주고" in text
-    assert "경청하는 배려가 살아" in text
-    assert "먼저 알아봐 주고 챙겨 주며" in text_high
+    # 고등 가정은 한 단계 낮아진 서술을 쓴다(#50).
+    assert "꼭 필요할 때는 부모가 그 학생의 이야기를 들어주고 챙겨 주는 정도의 배려" in text_high
+    assert "한 사람의 인격으로 대해 주고" not in text
+    assert "경청하는 배려가 살아" not in text
 
-    # 상위 보기 상향 — 가정·학교에서 인정받는 긍정 경험을 장면에 넣으라는 원칙.
+    # 긍정 경험 원칙은 가정에만 남는다(#50).
     assert "장면이 가정을 다룰 때는" in text
-    assert "장면이 학교를 다룰 때는" in text
     assert "고개를 끄덕이며 받아 주거나" in text
-    assert "말을 들어주고 잘한 점을 알아봐 주는 순간" in text
+    # 학교·온라인에는 긍정 경험을 새로 넣으라는 지시가 없다.
+    assert "장면이 학교를 다룰 때는" not in text
+    assert "잘한 점을 알아봐 주는 순간" not in text
     # 학교급이 올라갈수록 옅어지는 기존 방향과 중등 가정 축은 유지된다.
     assert "학교급이 올라갈수록 옅어집니다" in text
     assert "중학생을 고등학생보다 차갑게 그리지 마세요" in text
@@ -1080,3 +1083,67 @@ def test_scene_prompt_uses_positive_framing_and_raises_top_option():
     assert "예의" not in text_mid
     assert "예의" not in text_high
     assert "온라인에서는 공부 정보를 찾고" in text_high
+
+
+# ===========================================================================
+# 긍정 지시 가정 한정 + 마찰 학교급 분산 (이슈 #50, `SA` v8) — T-S26 ~ T-S27
+# ===========================================================================
+def test_scene_prompt_limits_positive_cue_to_home_and_lowers_high_school():
+    """T-S26 — 긍정 경험은 가정 장면에만, 고등 가정 문장은 한 단계 낮춘다."""
+    text = YOUTH_PROMPT_SCENE_GEN
+    text_high = text.split("- 고등학교:", 1)[1].split("[출력 형식]", 1)[0]
+
+    # 가정 원칙은 남되 "그런 순간은 하나만"으로 범위를 좁힌다.
+    assert "장면이 가정을 다룰 때는" in text
+    assert "그런 순간은 하나만 담으세요" in text
+    assert "초등·중학생의 장면에서는 이 순간이 분명하고 따뜻하게" in text
+    assert "고등학생의 장면에서는" in text
+    # 학교·온라인 장면에 긍정 경험을 새로 넣으라는 지시는 없다(#48 원칙 제거).
+    assert "잘한 점을 알아봐 주는 순간" not in text
+    assert "학교를 다룰 때는" not in text
+
+    # 고등 가정 — "인격·경청" 수준에서 "꼭 필요할 때 들어주고 챙기는" 수준으로.
+    assert "학업·진로 이야기가 앞서고 대화가 짧은 편이지만" in text_high
+    assert "꼭 필요할 때는 부모가 그 학생의 이야기를 들어주고 챙겨 주는" in text_high
+    assert "한 사람의 인격으로" not in text
+    # 원칙의 같은 문장도 낮춘다 — 초 > 중 > 고 방향 문구는 유지.
+    assert "고등학생도 꼭 필요할 때는 부모와 교사가 이야기를 들어주고 챙겨 주는" in text
+    assert "옅어지는 것은 다정함이지" in text
+    assert "중학생을 고등학생보다 차갑게 그리지 마세요" in text
+
+    # 마찰 장면은 배정 학생에게만, 빈도가 드러나게 한두 문장으로 구체화한다.
+    assert "되풀이되는 잔소리" in text
+    assert "한두 문장 안에서" in text
+    assert "공격적인 언행이나 모욕으로 키우지 마세요" in text
+
+
+def test_scene_friction_plan_spreads_school_levels():
+    """T-S27 — 마찰 배정은 학교급을 돌려 고르게, 10%·결정성을 지킨다."""
+    import random as _random
+    from core.youth_persona import sample_youth_personas
+
+    panel = sample_youth_personas(default_youth_dims(), 60, _random.Random(3))
+    plan = scene_friction_plan(panel, 5)
+    # 60명·배치 다섯이면 6명(10%)만 배정한다.
+    assert len(plan) == 6
+    assert sorted(plan) == [0, 2, 4, 6, 8, 10]
+    levels = [scene_school_level(panel[b * 5 + (slot - 1)])
+              for b, slot in plan.items()]
+    # 세 학교급이 고르게(각 두 명) 걸린다 — 한 학교급 0건이 되지 않는다.
+    assert sorted(levels) == ["고등학교", "고등학교", "중학교", "중학교",
+                              "초등학교", "초등학교"]
+    # 자리는 묶음 크기 안이고, 같은 패널이면 늘 같은 계획(재개 캐시 키).
+    assert all(1 <= slot <= 5 for slot in plan.values())
+    assert scene_friction_plan(panel, 5) == plan
+    # 배정 블록은 그 자리의 학교급을 함께 적는다.
+    for b, slot in plan.items():
+        level = scene_school_level(panel[b * 5 + (slot - 1)])
+        block = scene_friction_block(b, 5, slot=slot, school_level=level)
+        assert f"({level})" in block
+        assert "한 명에게만" in block
+    # 학교급 축이 없는 묶음은 배정을 건너뛴다(예외 없음).
+    assert scene_friction_plan([{"학교급": ""}] * 10, 5) == {}
+    assert scene_friction_plan([], 5) == {}
+    # 작은 패널도 배정 비율을 지킨다 — 두 묶음에 한 번.
+    small = sample_youth_personas(default_youth_dims(), 10, _random.Random(5))
+    assert sorted(scene_friction_plan(small, 5)) == [0]

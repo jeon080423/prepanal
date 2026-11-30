@@ -38,8 +38,8 @@ from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
 from .reserve_cap import (NO_CAP, apply_reserve_cap, cap_for_level,
                           composite_cap_for_level, composite_labels)
 from .youth_persona import youth_persona_to_text
-from .youth_prompt import (build_scene_prompt, validate_scenes,
-                           youth_prompt_block)
+from .youth_prompt import (build_scene_prompt, scene_friction_plan,
+                           validate_scenes, youth_prompt_block)
 
 
 class UnknownStrategyError(ValueError):
@@ -84,6 +84,11 @@ class GenerationContext:
     # 이번 묶음의 순서(0부터) — services가 배치 루프에서 채운다. 장면 1단계의
     # 묶음 마찰 배정(이슈 #42)에만 쓰고 rng·분포 프롬프트는 건드리지 않는다.
     batch_index: int = 0
+    # 청소년 패널 전체(이슈 #50) — services가 채운다. 장면 1단계의 마찰 배정을
+    # 묶음 순서가 아니라 학교급이 고르게 걸리도록 패널 전체 기준으로 한 번
+    # 계산하기 위해서다(계산 결과는 `friction_slots`에 보관·재사용).
+    youth_panel: list | None = None
+    friction_slots: dict | None = None
     # Nemotron 측면 선택 (Phase 2): 프롬프트 조건으로 쓸 페르소나 측면.
     # None이면 기본값(요약+직업). 예: 식생활 조사면 family/culinary 추가.
     nemotron_facets: tuple[str, ...] | None = None
@@ -460,13 +465,22 @@ def _attach_youth_scenes(ctx: GenerationContext, personas: list[dict],
       함수라 재개 시 같은 키가 나온다.
     - **rng 미소비**: 재개 재생성의 난수 순서가 그대로 유지된다.
     - **묶음 마찰 배정**: 프롬프트에 묶음 순서(`ctx.batch_index`)를 넘겨
-      정해진 한 학생에게만 가벼운 마찰을 배정한다(이슈 #42). 묶음 순서는
-      재개 시에도 같은 값이라 장면 캐시 키가 일치한다.
+      정해진 한 학생에게만 가벼운 마찰을 배정한다(이슈 #42). 이슈 #50부터는
+      패널 전체 기준 계획(`scene_friction_plan`)이 학교급을 돌려 정한 자리를
+      넘겨 한 학교급에 몰리지 않게 한다. 묶음 순서·계획 모두 결정적이라
+      재개 시 장면 캐시 키가 일치한다.
     - **조용한 폴백 없음**: 형식 위반은 ValueError → 3회 재시도, 3회 실패면
       예외로 실행을 멈춘다. 폴백으로 A와 같은 분포가 되면 조 라벨이 오염된다.
     """
+    plan = getattr(ctx, "friction_slots", None)
+    if plan is None:
+        panel = getattr(ctx, "youth_panel", None)
+        plan = scene_friction_plan(panel, getattr(ctx, "batch_size", 5)) if panel else {}
+        ctx.friction_slots = plan
+    slot = plan.get(int(getattr(ctx, "batch_index", 0)))
     prompt = build_scene_prompt(personas, ctx.youth_prompt_variant,
-                                getattr(ctx, "batch_index", 0))
+                                getattr(ctx, "batch_index", 0),
+                                friction_slot=slot)
     key = _cache_key(ctx.provider_id, ctx.model, prompt)
     was_cached = key in ctx.cache
     parsed = _call_with_retry(ctx, prompt, len(personas),
