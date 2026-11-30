@@ -76,7 +76,10 @@ def test_preregistered_thresholds_match_design():
     assert ab.ORDER_RULE_IDS == ("D4", "D5", "D6")
     assert ab.ORDER_MIN_HITS == 2
     # 장면 2단계 고유선·60명 미리보기 (설계 §4.2·§4.3)
-    assert ab.SCENE_ARMS == ("SA",)
+    assert ab.SCENE_ARMS == ("SA", "S")
+    # S는 A 블록 제거 교차 진단 조 — 선택(채택) 대상에서 뺀다(이슈 #38).
+    assert ab.CROSS_ARMS == ("S",)
+    assert set(ab.CROSS_ARMS) <= set(ab.SCENE_ARMS)
     assert ab.BOTTLENECK_TAIL_DELTA_MIN == 5.0
     assert ab.BOTTLENECK_Q_MAE_DELTA_MIN == 3.0
     assert ab.PREVIEW_MAE_MAX == 5.0
@@ -85,8 +88,8 @@ def test_preregistered_thresholds_match_design():
 
 
 def test_arm_order_and_defaults():
-    assert ab.ARMS_ORDER == ("off", "A", "B", "C", "SA")
-    assert ab.INTERVENTION_ORDER == ("A", "B", "C", "SA")
+    assert ab.ARMS_ORDER == ("off", "A", "B", "C", "S", "SA")
+    assert ab.INTERVENTION_ORDER == ("A", "B", "C", "S", "SA")
     assert ab.DEFAULT_SAFE_QUESTIONS == "Q4,Q5"
     assert ab.DEFAULT_NEG_QUESTIONS == "Q1,Q2"
 
@@ -420,3 +423,38 @@ def test_baseline_not_in_arms_raises(tmp_path):
     with pytest.raises(ValueError):
         ab.build_report(files, QUESTIONS, None, ["Q4"], ["Q1", "Q2"], {},
                         label="t", baseline="off")
+
+
+# ---------------------------------------------------------------------------
+# T-S15 — A 블록 제거 교차 조(S) 인식·교차 진단 표시·선택 제외 (이슈 #38)
+# 수치는 전부 가짜다.
+# ---------------------------------------------------------------------------
+def test_cross_arm_s_is_diagnostic_and_excluded_from_selection(tmp_path):
+    rows = [_row(Q4_OPTS[3], Q4_OPTS[3], Q4_OPTS[2]) for _ in range(4)]
+    files = {"A": _write_csv(tmp_path / "A.csv", rows),
+             "S": _write_csv(tmp_path / "S.csv", rows),
+             "SA": _write_csv(tmp_path / "SA.csv", rows)}
+    report = ab.build_report(files, QUESTIONS, None, ["Q4"], ["Q1", "Q2"], {},
+                             label="t", baseline="A")
+    by_arm = {j["조"]: j for j in report["판정"]}
+    assert by_arm["S"]["교차 진단"] is True
+    assert by_arm["S"]["병목선 대상"] is True      # S도 장면 2단계 조다
+    assert by_arm["SA"]["교차 진단"] is False
+    # 교차 진단 조는 선택(채택) 후보에서 빠진다.
+    assert report["결정"]["교차 진단"] == ["S"]
+    assert report["결정"]["선택"] != "S"
+    assert "S" not in report["결정"]["순위"]
+    md = ab.write_markdown(report, tmp_path / "out" / "r.md")
+    text = md.read_text(encoding="utf-8")
+    assert "(교차 진단)" in text
+    assert "S만 보고 채택하지 않는다" in text
+
+
+def test_cross_only_arms_yield_no_selection(tmp_path):
+    rows = [_row(Q4_OPTS[3], Q4_OPTS[3], Q4_OPTS[2]) for _ in range(4)]
+    files = {"A": _write_csv(tmp_path / "A.csv", rows),
+             "S": _write_csv(tmp_path / "S.csv", rows)}
+    report = ab.build_report(files, QUESTIONS, None, ["Q4"], ["Q1", "Q2"], {},
+                             label="t", baseline="A")
+    assert report["결정"]["선택"] is None
+    assert "교차 진단" in report["결정"]["사유"]
