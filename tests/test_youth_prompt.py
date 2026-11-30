@@ -1093,8 +1093,9 @@ def test_scene_prompt_limits_positive_cue_to_home_and_lowers_high_school():
     text = YOUTH_PROMPT_SCENE_GEN
     text_high = text.split("- 고등학교:", 1)[1].split("[출력 형식]", 1)[0]
 
-    # 가정 원칙은 남고, 범위는 가정으로 한정한다.
+    # 가정 원칙은 남되 "그런 순간은 하나만"으로 범위를 좁힌다.
     assert "장면이 가정을 다룰 때는" in text
+    assert "그런 순간은 하나만 담으세요" in text
     assert "초등·중학생의 장면에서는 이 순간이 분명하고 따뜻하게" in text
     assert "고등학생의 장면에서는" in text
     # 학교·온라인 장면에 긍정 경험을 새로 넣으라는 지시는 없다(#48 원칙 제거).
@@ -1146,67 +1147,3 @@ def test_scene_friction_plan_spreads_school_levels():
     # 작은 패널도 배정 비율을 지킨다 — 두 묶음에 한 번.
     small = sample_youth_personas(default_youth_dims(), 10, _random.Random(5))
     assert sorted(scene_friction_plan(small, 5)) == [0]
-
-
-# ===========================================================================
-# 가정 긍정 지시 강도 복원 (이슈 #52, `SA` v9) — T-S28
-# ===========================================================================
-def test_scene_prompt_restores_home_positive_cue_strength():
-    """T-S28 — 가정 긍정 지시는 #50의 축소 표현을 빼고 강도를 되올린다(#54에서 중간 강도로 조율)."""
-    text = YOUTH_PROMPT_SCENE_GEN
-    home = [line for line in text.splitlines()
-            if line.startswith("- 장면이 가정을 다룰 때는")]
-    assert len(home) == 1
-    home = home[0]
-
-    # 축소 표현(#50)은 사라지고, 가정 지시의 강도 표현은 남는다.
-    assert "그런 순간은 하나만 담으세요" not in text
-    assert "장면 가운데 하나를 골라" in home
-    assert "그 순간을 분명히" in home
-
-    # 범위는 계속 가정에만 둔다 — 학교·온라인으로 번지지 않는다.
-    assert "학교를 다룰 때는" not in text
-    assert "온라인을 다룰 때는" not in text
-
-    # 고등 완화(#50)는 그대로 — 강도 조율이 고등까지 끌어올리지 않는다.
-    assert "꼭 필요할 때 짧게 들어주고 챙기는 정도로 담담하게" in home
-
-    # 부정 어휘 0건·숫자 0건(누설 가드)은 그대로다.
-    for negative in ("무시", "함부로", "말을 끊"):
-        assert negative not in text
-    assert re.findall(r"\d", home) == []
-
-
-# ===========================================================================
-# 가정 긍정 지시 강도 중간 조율 (이슈 #54, `SA` v10) — T-S29
-# ===========================================================================
-def test_scene_prompt_keeps_cue_strength_between_v8_and_v9():
-    """T-S29 — 강도는 #50과 #52 사이 — "분명히"는 남기고 "중심 장면" 지시는 뺀다."""
-    text = YOUTH_PROMPT_SCENE_GEN
-    home = [line for line in text.splitlines()
-            if line.startswith("- 장면이 가정을 다룰 때는")]
-    assert len(home) == 1
-    home = home[0]
-
-    # #52(강)의 "분명히"는 남고, 장면을 길게 만들던 "중심 장면" 지시는 빠진다.
-    assert "그 순간을 분명히" in home
-    assert "중심 장면" not in home
-    assert "하루의 중심" not in home
-    # #50(약)의 축소 표현도 돌아오지 않는다.
-    assert "하나만 담으세요" not in home
-    # 문장은 여전히 "장면 가운데 하나를 골라 … 구체적으로 넣으세요" 꼴로 끝난다.
-    assert "장면 가운데 하나를 골라, 그 순간을 분명히 구체적으로 넣으세요" in home
-
-    # 원칙 줄은 한 줄만 있고, 다른 원칙(마찰·학교급 방향)은 그대로다.
-    assert "되풀이되는 잔소리" in text
-    assert "한두 문장 안에서" in text
-    assert "학교급이 올라갈수록 옅어집니다" in text
-    assert "중학생을 고등학생보다 차갑게 그리지 마세요" in text
-    # 초·중은 분명하고 따뜻하게 / 고등은 담담하게(#50) 유지.
-    assert "초등·중학생의 장면에서는 이 순간이 분명하고 따뜻하게" in home
-    assert "학업·진로 이야기가 앞서는 가운데 꼭 필요할 때 짧게 들어주고 챙기는 정도로 담담하게" in home
-
-    # 누설 가드 — 숫자 0건·부정 어휘 0건.
-    for negative in ("무시", "함부로", "말을 끊"):
-        assert negative not in text
-    assert re.findall(r"\d", home) == []
