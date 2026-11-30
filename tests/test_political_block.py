@@ -28,8 +28,8 @@ from core.political_block import (BLOCK_MINOR, BLOCK_NONE, BLOCK_MIN_RESPONDENTS
                                   CELL_LABELS, build_block_prompt,
                                   detect_political_roles, has_political_cells,
                                   parse_block_table, party_blocks, persona_cell,
-                                  roles_are_usable, sample_from_block,
-                                  summarize_political_block)
+                                  reconcile_party_margin, roles_are_usable,
+                                  sample_from_block, summarize_political_block)
 from core.services import GenerationService
 from core.strategies import (BlockJointStrategy, GenerationContext,
                              get_strategy, select_strategy)
@@ -114,8 +114,11 @@ def _fixed_party(cell: str) -> dict:
 
 
 def make_table_obj() -> dict:
-    return {cell: {"party": _fixed_party(cell), "blocks": _block_rows(cell)}
-            for cell in CELL_LABELS}
+    # "전체" = 무조건부 마진 행(이슈 #64). 셀 가중합이 이 행과 같아야 한다.
+    obj = {"전체": {"party": _party_row(더불어민주당=0.5, 국민의힘=0.5)}}
+    obj.update({cell: {"party": _fixed_party(cell), "blocks": _block_rows(cell)}
+                for cell in CELL_LABELS})
+    return obj
 
 
 def make_raw(obj=None) -> str:
@@ -528,7 +531,7 @@ class TestServiceWiring:
         assert summary["셀 수"] == len(CELL_LABELS)
         assert summary["응답자"] == 300
         assert summary["블록별 응답자"]
-        assert summary["셀별 정당 분포"]["높음×진보"]["더불어민주당"] == pytest.approx(1.0)
+        assert summary["셀별 정당 분포"]["높음×진보"]["더불어민주당"] > 0.9
         assert svc.last_gen_meta["정치 블록 표"].startswith("정치 블록 표 사용")
 
     def test_non_political_project_has_no_block_keys(self):
@@ -600,3 +603,203 @@ class TestSummaryAndDisplay:
         assert len(json.dumps(summary["표"], ensure_ascii=False)) <= pb.TABLE_JSON_MAX_CHARS
         # 0인 보기는 저장하지 않는다.
         assert "국민의힘" not in summary["표"]["cells"]["높음×진보"]["party"]
+
+
+# ---------------------------------------------------------------------------
+# 9) 전체(마진) 행 + 마진 정합 — 정당 방향 뒤집힘 방지 (이슈 #64)
+# ---------------------------------------------------------------------------
+NONE_OPT = "지지하는 정당 없다 / 잘 모르겠다"
+
+# 셀별 응답자 인원(합 100). 진보보다 보수 쪽 셀이 큰 구성 — 가중합 방향이
+# 셀 안쪽 우열과 반대로 뒤집히는 조건을 만든다(결함 재현용 합성값).
+CELL_WEIGHTS = {
+    "높음×진보": 9, "보통×진보": 9, "낮음×진보": 9,
+    "높음×중도": 14, "보통×중도": 15, "낮음×중도": 14,
+    "높음×보수": 10, "보통×보수": 10, "낮음×보수": 10,
+}
+
+MARGIN_ROW = {
+    "더불어민주당": 0.45, "국민의힘": 0.35, "조국혁신당": 0.05,
+    "진보당": 0.02, "개혁신당": 0.04, "이외 정당/단체": 0.02, NONE_OPT: 0.07,
+}
+
+
+def _skewed_obj(margin: dict | None = None) -> dict:
+    """셀 안쪽 방향은 옳지만 가중합이 뒤집히는 표(합성 픽스처)."""
+    obj = {"전체": {"party": dict(margin if margin is not None else MARGIN_ROW)}}
+    for cell in CELL_LABELS:
+        if "진보" in cell:
+            party = _party_row(더불어민주당=0.60, 국민의힘=0.10, 조국혁신당=0.05,
+                               진보당=0.03, 개혁신당=0.02, **{NONE_OPT: 0.20})
+        elif "보수" in cell:
+            party = _party_row(더불어민주당=0.05, 국민의힘=0.70, 조국혁신당=0.01,
+                               개혁신당=0.02, **{"이외 정당/단체": 0.02,
+                                                NONE_OPT: 0.20})
+        else:
+            party = _party_row(더불어민주당=0.35, 국민의힘=0.30, 조국혁신당=0.04,
+                               진보당=0.01, 개혁신당=0.03,
+                               **{"이외 정당/단체": 0.02, NONE_OPT: 0.25})
+        obj[cell] = {"party": party, "blocks": _block_rows(cell)}
+    return obj
+
+
+def _raw(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False)
+
+
+def _weighted(table: dict, weights: dict) -> dict:
+    total = float(sum(weights.values()))
+    return {o: sum(weights[c] * table["cells"][c]["party"].get(o, 0.0)
+                   for c in weights) / total
+            for o in table["party_options"]}
+
+
+class TestMarginRow:
+    def test_margin_row_parsed(self):
+        table = parse_block_table(make_raw(), CELL_LABELS, POLITICAL_QS)
+        assert table["overall_party"]["더불어민주당"] == pytest.approx(0.5)
+        assert sum(table["overall_party"].values()) == pytest.approx(1.0)
+
+    def test_margin_key_variants(self):
+        for key in ("전체 분포", "전체(성인)", "overall", "total"):
+            obj = make_table_obj()
+            obj[key] = obj.pop("전체")
+            table = parse_block_table(_raw(obj), CELL_LABELS, POLITICAL_QS)
+            assert table["overall_party"]["국민의힘"] == pytest.approx(0.5)
+
+    def test_margin_without_party_wrapper(self):
+        obj = make_table_obj()
+        obj["전체"] = dict(obj["전체"]["party"])
+        table = parse_block_table(_raw(obj), CELL_LABELS, POLITICAL_QS)
+        assert table["overall_party"]["더불어민주당"] == pytest.approx(0.5)
+
+    def test_margin_outside_cells_wrapper(self):
+        """셀 묶음이 래퍼 안에 있고 마진 행은 바깥에 있어도 읽는다."""
+        obj = make_table_obj()
+        wrapped = {"표": {k: v for k, v in obj.items() if k != "전체"},
+                   "전체": obj["전체"]}
+        table = parse_block_table(_raw(wrapped), CELL_LABELS, POLITICAL_QS)
+        assert table["overall_party"]["더불어민주당"] == pytest.approx(0.5)
+
+    def test_missing_margin_raises(self):
+        obj = make_table_obj()
+        obj.pop("전체")
+        with pytest.raises(ValueError, match="마진"):
+            parse_block_table(_raw(obj), CELL_LABELS, POLITICAL_QS)
+
+    def test_prompt_requires_margin(self):
+        prompt = build_block_prompt(detect_political_roles(POLITICAL_QS),
+                                    CELL_LABELS, POLITICAL_QS)
+        assert "\"전체\"" in prompt
+        assert "전체 응답자" in prompt
+        assert "가중" in prompt          # 셀 가중합 == 전체 행 조건
+
+
+class TestReconcileMargin:
+    def _table(self, margin=None) -> dict:
+        return parse_block_table(_raw(_skewed_obj(margin)), CELL_LABELS,
+                                 POLITICAL_QS)
+
+    def test_fixture_reproduces_reversed_direction(self):
+        """보정 전: 셀 안쪽은 옳은데 가중합은 국힘이 앞선다(결함 재현)."""
+        table = self._table()
+        before = _weighted(table, CELL_WEIGHTS)
+        assert before["국민의힘"] > before["더불어민주당"]
+        assert table["cells"]["높음×진보"]["party"]["더불어민주당"] > \
+            table["cells"]["높음×진보"]["party"]["국민의힘"]
+
+    def test_reconcile_follows_margin(self):
+        table = self._table()
+        new, info = reconcile_party_margin(table, CELL_WEIGHTS)
+        after = _weighted(new, CELL_WEIGHTS)
+        assert info["적용"] is True and info["수렴"] is True
+        assert after["더불어민주당"] == pytest.approx(MARGIN_ROW["더불어민주당"],
+                                                      abs=2e-3)
+        assert after["국민의힘"] == pytest.approx(MARGIN_ROW["국민의힘"], abs=2e-3)
+        assert after["더불어민주당"] > after["국민의힘"]
+
+    def test_rows_stay_normalized_and_structure_kept(self):
+        table = self._table()
+        new, _info = reconcile_party_margin(table, CELL_WEIGHTS)
+        for cell, row in new["cells"].items():
+            assert sum(row["party"].values()) == pytest.approx(1.0)
+            assert min(row["party"].values()) >= 0.0
+        prog = new["cells"]["높음×진보"]["party"]
+        cons = new["cells"]["높음×보수"]["party"]
+        assert prog["더불어민주당"] > prog["국민의힘"]      # 셀 내부 우열 보존
+        assert cons["국민의힘"] > cons["더불어민주당"]
+        # 조건부 행은 손대지 않는다.
+        assert new["cells"]["높음×진보"]["blocks"] == \
+            table["cells"]["높음×진보"]["blocks"]
+        # 입력 표는 바뀌지 않는다(순수 함수).
+        assert table["cells"]["높음×진보"]["party"]["더불어민주당"] == pytest.approx(0.60)
+
+    def test_zero_target_option_disappears(self):
+        margin = dict(MARGIN_ROW)
+        margin["조국혁신당"] = 0.0
+        margin[NONE_OPT] = MARGIN_ROW[NONE_OPT] + MARGIN_ROW["조국혁신당"]
+        table = self._table(margin)
+        new, info = reconcile_party_margin(table, CELL_WEIGHTS)
+        after = _weighted(new, CELL_WEIGHTS)
+        assert after["조국혁신당"] == pytest.approx(0.0, abs=1e-6)
+        assert info["수렴"] is True
+
+    def test_equal_weights_without_counts(self):
+        table = self._table()
+        new, info = reconcile_party_margin(table, None)
+        even = {c: 1 for c in CELL_LABELS}
+        after = _weighted(new, even)
+        assert info["적용"] is True
+        assert after["더불어민주당"] == pytest.approx(MARGIN_ROW["더불어민주당"],
+                                                      abs=2e-3)
+
+    def test_options_without_cell_mass_are_reported(self):
+        """마진에만 있고 셀에는 없는 보기는 만들지 않고 계측에 사유를 남긴다."""
+        table = self._table()
+        for cell in table["cells"]:
+            table["cells"][cell]["party"]["진보당"] = 0.0
+        new, info = reconcile_party_margin(table, CELL_WEIGHTS)
+        assert "진보당" in info["질량없는 보기"]
+        assert _weighted(new, CELL_WEIGHTS)["진보당"] == pytest.approx(0.0, abs=1e-9)
+
+    def test_table_without_margin_is_untouched(self):
+        table = self._table()
+        table.pop("overall_party")
+        out, info = reconcile_party_margin(table, CELL_WEIGHTS)
+        assert out is table
+        assert info["적용"] is False
+
+    def test_none_table(self):
+        out, info = reconcile_party_margin(None)
+        assert out is None and info["적용"] is False
+
+
+class TestServiceMarginWiring:
+    def test_q2_direction_follows_margin(self):
+        stub = _Stub(table=_skewed_obj())
+        svc, df = _run_service(POLITICAL_QS, stub)
+        counts = df["Q2"].value_counts()
+        assert counts.get("더불어민주당", 0) > counts.get("국민의힘", 0)
+        summary = (svc.last_estimation or {}).get("정치 블록 표")
+        assert summary["마진 보정"]["적용"] is True
+        assert summary["마진 보정"]["수렴"] is True
+        assert "마진 보정" in svc.last_gen_meta["정치 블록 표"]
+
+    def test_cell_dist_in_summary_is_reconciled(self):
+        stub = _Stub(table=_skewed_obj())
+        svc, _df = _run_service(POLITICAL_QS, stub)
+        summary = (svc.last_estimation or {})["정치 블록 표"]
+        prog = summary["셀별 정당 분포"]["높음×진보"]
+        assert prog["더불어민주당"] > prog["국민의힘"]
+        assert summary["표"]["overall"]["더불어민주당"] == \
+            pytest.approx(MARGIN_ROW["더불어민주당"], abs=1e-3)
+
+    def test_missing_margin_falls_back(self):
+        obj = _skewed_obj()
+        obj.pop("전체")
+        stub = _Stub(table=obj)
+        svc, df = _run_service(POLITICAL_QS, stub)
+        assert stub.block_calls == 3          # 마진 없는 표는 쓰지 않는다
+        summary = (svc.last_estimation or {})["정치 블록 표"]
+        assert summary["사용"] is False
+        assert df["Q2"].notna().all()

@@ -43,10 +43,23 @@
     "블록×견제방향"은 그 값이 줄어야 하는 **구조적 근거**를 보여주는
     보조 지표다.
 
+정당 방향 결함과 마진 정합(이슈 #64)
+    표를 쓴 실행에서 Q2 1순위가 실제 조사와 반대로 나오는 결함이 두 호에서
+    반복됐다. 확인된 원인은 파싱·열/행 매핑이 아니라 **표의 구조**다.
+    - 셀 안쪽 방향은 옳다(진보 셀은 민주 계열, 보수 셀은 국힘 계열이 앞섬).
+    - 그러나 표는 무조건부 전체 분포(마진)를 한 번도 참조하지 않았고, 9셀
+      정당 행을 응답자 셀 비중으로 가중한 값이 곧 Q2가 됐다. 셀별 무당 과대와
+      셀 비중 차이가 겹치면 가중합이 조용히 뒤집힌다.
+    그래서 표에 **"전체" 마진 행을 필수로** 받고(없으면 표를 쓰지 않고 기존
+    경로로 폴백), `reconcile_party_margin()`이 셀 행을 셀 비중으로 가중해
+    마진에 맞추는 비율 보정(IPF)을 건다. 각 셀 행 합 1과 셀 내부 상대 구조는
+    보존한 채 열 질량만 마진으로 맞춘다.
+
 알려진 한계
     - 표는 실행당 1회 추출이므로 LLM이 셀 방향을 잘못 잡으면 전 응답자가
       같은 방향으로 틀린다(분산은 줄고 편향은 남을 수 있다 — 설계 문서가
-      ①-B를 A/B로 측정하라고 한 이유).
+      ①-B를 A/B로 측정하라고 한 이유). 마진 정합은 **총합**만 보정하며, 마진
+      자체가 틀리면 그것까지 고치지 못한다(마진은 모델의 무조건부 추정이다).
     - 체크포인트 재개 시 완료 배치도 난수 재현을 위해 다시 도는 경로가
       있으므로, 재개 실행의 `응답자` 계측은 실제 행 수보다 클 수 있다.
 """
@@ -98,6 +111,13 @@ PROB_SUM_TOL = 0.10
 
 # 퍼센트 표기 판정 범위 (0~100으로 온 행).
 PERCENT_SUM_RANGE = (90.0, 110.0)
+
+# 표 안의 무조건부 전체 분포(마진) 행 키 — 모델이 조금 다르게 써도 받는다.
+MARGIN_LABELS = ("전체", "전체 분포", "전체 마진", "overall", "total")
+
+# 마진 정합(IPF) — 목표 편차(확률 1 기준)와 반복 상한.
+MARGIN_TOL = 1e-3
+MARGIN_MAX_ITER = 200
 
 # ---------------------------------------------------------------------------
 # 정치 역할 판정 — 보기 문자열이 아니라 문항 역할을 본다 (4차 ②와 같은 원칙)
@@ -317,23 +337,27 @@ def build_block_prompt(roles: dict[str, str], cells=CELL_LABELS,
 {blockblock}
 
 [요구]
+0) "전체" 행: 셀을 나누지 않은 **전체 응답자**의 정당 지지 분포. (합 1)
 1) 각 셀의 "party": 정당 지지 문항의 보기별 선택 확률. (합 1)
 2) 각 셀의 "blocks": 블록마다, 그 정당을 지지하는 사람들이 나머지 정치 문항에서
    각 보기를 고를 조건부 확률. (블록 × 문항마다 합 1)
    - 정치 성향·관심도에 따라 정당 선택 자체가 달라지게 하세요.
+   - 9셀의 "party" 행을 그 셀의 응답자 비중으로 가중해 더하면 "전체" 행과
+     같아야 합니다. 셀을 옳게 나눠도 총합이 어긋나면 표가 틀린 것입니다.
    - 같은 블록 안에서는 정당 지지와 모순되지 않게 하세요
      (그 정당을 지지하는 사람들이 실제로 답할 법한 분포).
    - 무당·유보 블록은 정당을 고르지 않은 사람들의 분포입니다.
 
 [출력 형식]
 JSON 객체로만 출력하세요. 설명이나 코드펜스 없이 아래 형식 그대로:
-{{"높음×진보": {{"party": {{"{example_block}": 0.5, "...": 0.1}},
-               "blocks": {{"{example_block}": {{"{example_q}": {{"...": 0.6}}, ...}},
+{{"전체": {{"party": {{"<보기>": 0.2, "...": 0.1}}}},
+ "높음×진보": {{"party": {{"<보기>": 0.3, "...": 0.1}},
+               "blocks": {{"{example_block}": {{"{example_q}": {{"<보기>": 0.6}}, ...}},
                           "...": {{...}}}}}},
  "높음×중도": {{...}}, ... , "낮음×보수": {{...}}}}
 
 - 셀 키는 정확히 다음 {len(cells)}개만 사용하세요: {', '.join(cells)}
-- 보기 문자열은 위 보기 목록의 문자열을 그대로 복사하세요.
+- 보기 문자열은 위 보기 목록의 문자열을 그대로 복사하세요(예시의 "<보기>" 자리에).
 - 확률은 0~1 사이 실수로 쓰고, 각 행의 합은 1로 맞추세요.
 - 없는 셀·없는 블록·없는 문항을 빼지 마세요. 모두 채우세요."""
 
@@ -421,6 +445,26 @@ def _pick_row(raw_row: dict, names: tuple[str, ...]) -> dict | None:
     norm_names = {_norm_key(n) for n in names}
     for key, val in raw_row.items():
         if _norm_key(key) in norm_names and isinstance(val, dict):
+            return val
+    return None
+
+
+def _find_margin_row(obj: dict | None) -> dict | None:
+    """표에서 무조건부 전체 분포(마진) 행을 찾는다.
+
+    키 이름은 `MARGIN_LABELS`를 정확히 쓰거나 앞부분이 "전체"이면 받는다
+    ("전체(성인)"처럼 덧붙인 경우).
+    """
+    if not isinstance(obj, dict):
+        return None
+    wanted = {_norm_key(v) for v in MARGIN_LABELS}
+    for key, val in obj.items():
+        if not isinstance(val, dict):
+            continue
+        nk = _norm_key(key)
+        if nk in wanted:
+            return val
+        if nk.startswith(_norm_key("전체")) or nk.startswith("overall"):
             return val
     return None
 
@@ -559,7 +603,8 @@ def parse_block_table(raw, cells=CELL_LABELS,
 
         {"cells": {셀: {"party": {보기: p},
                         "blocks": {블록: {qid: {보기: p}}}}},
-         "cell_labels": [...], "fallback": {"party": {...}, "blocks": {...}},
+         "cell_labels": [...], "overall_party": {보기: p},
+         "fallback": {"party": {...}, "blocks": {...}},
          "blocks": {블록: [보기...]}, "block_of_option": {보기: 블록},
          "party_options": [...], "questions": {"party": qid,
                                                "conditional": [qid...]},
@@ -588,6 +633,7 @@ def parse_block_table(raw, cells=CELL_LABELS,
     blocks = party_blocks(party_options)
     opt_block = block_of_option(blocks)
 
+    outer = obj
     obj = _find_nested_cells(obj, cells)
     parsed_cells: dict[str, dict] = {}
     missing: list[str] = []
@@ -648,6 +694,23 @@ def parse_block_table(raw, cells=CELL_LABELS,
             "정치 블록 표: 셀 누락 — " + ", ".join(missing[:4])
             + (" 등" if len(missing) > 4 else ""))
 
+    # 전체(마진) 행 — 셀 가중합을 검증할 기준이다. 없으면 표를 쓰지 않는다
+    # (방향이 검증되지 않은 표가 조용히 Q2를 결정하던 결함 — 이슈 #64).
+    raw_margin = _find_margin_row(obj) or _find_margin_row(outer)
+    raw_margin_party = (_pick_row(raw_margin,
+                                  ("party", "정당", "정당지지", "정당_지지"))
+                         if raw_margin is not None else None)
+    if raw_margin_party is None and raw_margin:
+        # 모델이 "party" 래포 없이 보기→확률로 바로 준 경우.
+        if any(_norm_key(k) in {_norm_key(o) for o in party_options}
+               for k in raw_margin):
+            raw_margin_party = raw_margin
+    if not isinstance(raw_margin_party, dict):
+        raise ValueError(
+            "정치 블록 표: 전체(마진) 행이 없습니다 — 셀 가중합을 검증할 수 "
+            "없어 표를 쓰지 않습니다.")
+    overall_party = _row_probs(party_q, raw_margin_party, "전체")
+
     # 셀 정보가 없는 응답자용 폴백 = 셀 평균
     fallback_party = _average_rows([c["party"] for c in parsed_cells.values()],
                                    party_options)
@@ -663,6 +726,7 @@ def parse_block_table(raw, cells=CELL_LABELS,
     table = {
         "cells": parsed_cells,
         "cell_labels": list(cells),
+        "overall_party": overall_party,
         "fallback": {"party": fallback_party, "blocks": fallback_blocks},
         "blocks": {k: list(v) for k, v in blocks.items()},
         "block_of_option": dict(opt_block),
@@ -673,6 +737,110 @@ def parse_block_table(raw, cells=CELL_LABELS,
     }
     table["direction"] = _direction_summary(table)
     return table
+
+
+# ---------------------------------------------------------------------------
+# 마진 정합 — 셀 행을 전체 분포에 맞춰 비율 보정 (이슈 #64)
+# ---------------------------------------------------------------------------
+def reconcile_party_margin(table: dict | None, weights: dict | None = None,
+                           tol: float = MARGIN_TOL,
+                           max_iter: int = MARGIN_MAX_ITER
+                           ) -> tuple[dict, dict]:
+    """표의 셀별 정당 행을 응답자 셀 비중으로 가중해 **전체(마진)** 에 맞춘다.
+
+    IPF(반복 비율 맞춤) — 각 셀 행의 합은 1로 유지하고, 보기별 열 질량만
+    마진에 맞춘다. 진보 셀 민주 우세 같은 **셀 내부 상대 구조는 보존**된다.
+
+    Args:
+        table:   `parse_block_table` 반환값.
+        weights: {셀: 인원} — 실제 응답자(personas)의 셀 분포를 넘긴다.
+                 없거나 모두 0이면 셀을 균등 가중한다.
+        tol:     허용 편차(확률 1 기준).
+        max_iter: 반복 상한.
+
+    Returns:
+        (new_table, info). info는 계측용:
+        {"적용": bool, "셀 가중": {...}, "보정 전": {...}, "목표": {...},
+         "보정 후": {...}, "반복": n, "최대편차": d, "수렴": bool}
+
+    마진 행이 없는 표(구버전)면 보정 없이 입력을 그대로 돌린다.
+    질량이 없는 보기는 창작하지 않는다(그 열은 0으로 남는다).
+    """
+    if not isinstance(table, dict) or not table.get("cells"):
+        return table, {"적용": False, "사유": "표 없음"}
+    target_raw = table.get("overall_party") or {}
+    options = [str(o) for o in (table.get("party_options") or [])]
+    if not options or not target_raw:
+        return table, {"적용": False, "사유": "전체(마진) 행 없음"}
+
+    cells = table["cells"]
+    given = {str(k): float(v or 0.0) for k, v in (weights or {}).items()}
+    w = {c: max(0.0, given.get(c, 0.0)) for c in cells}
+    total_w = sum(w.values())
+    if total_w <= 0:
+        w = {c: 1.0 for c in cells}
+        total_w = float(len(w))
+    w = {c: v / total_w for c, v in w.items()}
+
+    target = _normalize({o: float(target_raw.get(o, 0.0) or 0.0)
+                         for o in options})
+    rows = {c: _normalize({o: float(((cells[c].get("party") or {}).get(o, 0.0))
+                           or 0.0) for o in options})
+            for c in cells}
+
+    def aggregate():
+        return {o: sum(w[c] * rows[c].get(o, 0.0) for c in rows)
+                for o in options}
+
+    before = aggregate()
+    deviation = max(abs(before[o] - target[o]) for o in options)
+    iterations = 0
+    for iterations in range(1, max_iter + 1):
+        for o in options:
+            current = sum(w[c] * rows[c].get(o, 0.0) for c in rows)
+            if target[o] <= 0.0:
+                factor = 0.0
+            elif current <= 0.0:
+                continue          # 질량이 없으면 만들지 않는다
+            else:
+                factor = target[o] / current
+            if abs(factor - 1.0) > 1e-12:
+                for c in rows:
+                    rows[c][o] = rows[c].get(o, 0.0) * factor
+        for c in rows:
+            rows[c] = _normalize(rows[c])
+        after = aggregate()
+        deviation = max(abs(after[o] - target[o]) for o in options)
+        if deviation <= tol:
+            break
+    after = aggregate()
+
+    new_cells = {}
+    for c, row in cells.items():
+        new_row = dict(row)
+        new_row["party"] = {o: rows[c].get(o, 0.0) for o in options}
+        new_cells[c] = new_row
+    new_table = dict(table)
+    new_table["cells"] = new_cells
+    fallback = dict(table.get("fallback") or {})
+    fallback["party"] = _normalize({o: after[o] for o in options})
+    new_table["fallback"] = fallback
+    info = {
+        "적용": True,
+        "셀 가중": {c: round(w[c], 4) for c in w},
+        "보정 전": {o: round(before[o], 4) for o in options},
+        "목표": {o: round(target[o], 4) for o in options},
+        "보정 후": {o: round(after[o], 4) for o in options},
+        "반복": int(iterations),
+        "최대편차": round(deviation, 4),
+        "수렴": bool(deviation <= tol),
+        # 마진에는 있는데 어느 셀에도 질량이 없어 만들 수 없는 보기(창작 금지).
+        "질량없는 보기": [o for o in options
+                        if target[o] > 0
+                        and sum(w[c] * rows[c].get(o, 0.0) for c in rows) <= 0],
+    }
+    new_table["margin_reconcile"] = info
+    return new_table, info
 
 
 # ---------------------------------------------------------------------------
@@ -770,6 +938,9 @@ def _compact_table(table: dict | None) -> dict | None:
             },
         }
     return {"cells": cells, "blocks": table.get("blocks"),
+            "overall": {o: round(float(p), 4)
+                        for o, p in (table.get("overall_party") or {}).items()
+                        if float(p) > 0},
             "questions": table.get("questions")}
 
 
@@ -801,6 +972,7 @@ def summarize_political_block(log: dict | None) -> dict:
         "블록별 응답자": {str(k): int(v) for k, v in blocks.items()},
         "셀별 정당 분포": party_dist,
         "블록×견제방향": log.get("direction") or {},
+        "마진 보정": log.get("margin") or {},
         "표": None,
     }
     if used:
