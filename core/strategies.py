@@ -33,7 +33,8 @@ from .persona import build_persona_texts, persona_to_text
 from .political_block import (BLOCK_MIN_RESPONDENTS, CELL_LABELS, ROLE_PARTY,
                               build_block_prompt, detect_political_roles,
                               parse_block_table, persona_cell,
-                              roles_are_usable, sample_from_block)
+                              reconcile_party_margin, roles_are_usable,
+                              sample_from_block)
 from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
 from .reserve_cap import (NO_CAP, apply_reserve_cap, cap_for_level,
                           composite_cap_for_level, composite_labels)
@@ -245,6 +246,19 @@ def _party_cell(persona: dict | None):
     if interest and ideology:
         return (interest, ideology)
     return None
+
+
+def _persona_cell_weights(personas: list[dict] | None) -> dict[str, int]:
+    """응답자 목록 → {셀 라벨: 인원}. 정치 블록 표 마진 정합의 가중치다.
+
+    셀 정보가 없는 응답자는 세지 않는다(그들은 표의 셀 평균 행을 쓴다).
+    """
+    weights: dict[str, int] = {}
+    for persona in personas or []:
+        cell = persona_cell(persona)
+        if cell:
+            weights[cell] = weights.get(cell, 0) + 1
+    return weights
 
 
 def _apply_party_balance(ctx: GenerationContext, q: dict, probs: dict,
@@ -884,6 +898,7 @@ class BlockJointStrategy(GenerationStrategy):
             "party_dist": {cell: dict(row["party"])
                            for cell, row in table["cells"].items()},
             "direction": dict(table.get("direction") or {}),
+            "margin": dict(table.get("margin_reconcile") or {}),
             "error": "",
             "table": table,
         }
@@ -905,6 +920,7 @@ class BlockJointStrategy(GenerationStrategy):
             "block_counts": {},
             "party_dist": {},
             "direction": {},
+            "margin": {},
             "error": str(err),
             "table": None,
         }
@@ -921,6 +937,16 @@ class BlockJointStrategy(GenerationStrategy):
             self._record_fallback(ctx, e)
             return ConditionalElicitationStrategy().generate(
                 ctx, active, personas, rng)
+        # 이슈 #64: 표의 셀별 정당 행을 실제 응답자 셀 비중으로 가중해
+        # 전체(마진) 행에 맞춘다 — 총합이 검증되지 않은 표가 Q2를 결정해
+        # 정당 방향이 뒤집히는 것을 막는다.
+        try:
+            table, _margin_info = reconcile_party_margin(
+                table, _persona_cell_weights(personas))
+        except Exception as e:          # 보정 실패해도 실행은 죽이지 않는다
+            table = dict(table)
+            table["margin_reconcile"] = {"적용": False,
+                                         "사유": f"보정 실패: {e}"}
         log = self._init_log(ctx, table)
         qmap = {q["id"]: q for q in active}
         out: list[dict] = [{} for _ in personas]

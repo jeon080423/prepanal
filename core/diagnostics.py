@@ -653,6 +653,9 @@ def format_political_block(summary: dict | None) -> str:
     fallback = int(_num("셀 없음 폴백", int))
     if fallback:
         text += f" · 셀 없음 {fallback}명"
+    margin = summary.get("마진 보정") or {}
+    if isinstance(margin, dict) and margin.get("적용"):
+        text += " · 마진 보정"
     return text
 
 
