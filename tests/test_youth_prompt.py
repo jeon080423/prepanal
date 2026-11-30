@@ -21,6 +21,9 @@
   T-S9 1단계 프롬프트에 학교급·학년이 응답자별로 들어간다
   T-S10 리포트 도구의 SA 인식·`--baseline`·병목선은 test_youth_ab_report.py
   T-S11 1단계 원칙 — 큰 사건 창작 금지 유지 + 일상적 마찰 허용 명시
+  T-S16 1단계 — 학교급·학년 생활 맥락 템플릿(세 학교급·학년 단계·세 생활 축)
+  T-S17 1단계 — 마찰은 드문 일로 절제(#36 과보정 문구 부재)
+  T-S18 1단계 — `S` 동결본(SHA256) · `SA`와 문구 분리 · 실행 경로별 본문
 
 A 블록 제거 교차 (이슈 #38, `S`):
   T-S12 S 블록 = 공통 접두 + S 전용 장면 근거(2단계) — A 본문·A 참조 문구 0건
@@ -47,11 +50,13 @@ from core.strategies import (GenerationContext, _build_dist_prompt,
 from core.youth_persona import default_youth_dims
 from core.youth_prompt import (YOUTH_PROMPT_A, YOUTH_PROMPT_BLOCKS,
                                YOUTH_PROMPT_S_SCENE_USE, YOUTH_PROMPT_SCENE_GEN,
-                               YOUTH_PROMPT_SCENE_USE, YOUTH_PROMPT_SHARED,
+                               YOUTH_PROMPT_SCENE_GEN_S, YOUTH_PROMPT_SCENE_USE,
+                               YOUTH_PROMPT_SHARED,
                                YOUTH_PROMPT_VARIANT_NAMES, YOUTH_SCENE_VARIANTS,
                                YOUTH_SCENE_MAX_CHARS, build_scene_prompt,
                                is_scene_variant, normalize_youth_prompt_variant,
-                               validate_scenes, youth_prompt_block)
+                               scene_gen_text, validate_scenes,
+                               youth_prompt_block)
 
 # ----------------------------------------------------------------------------
 # 픽스처
@@ -417,7 +422,8 @@ class SceneAwareLLM:
 
     def __call__(self, provider_id, prompt, model):
         n = _profile_count(prompt)
-        if prompt.startswith(YOUTH_PROMPT_SCENE_GEN):
+        if prompt.startswith((YOUTH_PROMPT_SCENE_GEN,
+                              YOUTH_PROMPT_SCENE_GEN_S)):
             self.scene_calls += 1
             self.scene_prompts.append(prompt)
             return json.dumps(
@@ -466,20 +472,18 @@ def test_scene_prompt_texts_have_no_digits_or_leak_tokens():
         assert hits == []
 
 
-# T-S11 — 1단계 원칙: 극단 사건 창작 금지는 유지, 일상적 마찰 허용은 명시
+# T-S11 — 1단계 원칙: 극단 사건 창작 금지는 유지, 일상적 마찰은 드문 일로 절제
 def test_scene_prompt_allows_everyday_friction_keeps_extreme_event_ban():
+    """#40 — 마찰 허용(#36)은 유지하되 빈도·강도를 절제한다."""
     text = YOUTH_PROMPT_SCENE_GEN
     # 큰 사건 창작 금지 문구는 그대로 남아 있다.
     assert "지어내지 마세요" in text
-    for extreme in ("질병", "이혼", "전학"):
+    for extreme in ("질병", "이혼", "전학", "학대"):
         assert extreme in text
-    # 일상적 마찰은 있을 수 있다는 문구가 명시된다(존재만이 아니라 장면에서
-    # 빼지 말라는 지시까지 있어야 한다 — 원칙이 다시 평탄화되지 않게).
-    for token in ("잔소리", "언성", "무시", "다투"):
-        assert token in text
-    assert "빼지 마세요" in text
-    # 마찰의 정도·빈도는 프로필에 맞게 달라야 한다(전원 동일 장면 방지).
-    assert "빈도" in text
+    # 마찰은 있을 수 있으나 "흔한 일"이 아니라고 못박는다.
+    assert "흔한 일이 아닙니다" in text
+    # 정도·빈도를 학생마다 달리 적으라는 지시는 남아 있다.
+    assert "마찰" in text
 
 
 def test_scene_use_block_is_added_on_top_of_a():
@@ -760,3 +764,90 @@ def test_cross_s_checkpoint_resumes_itself():
     svc, df, _ = _run_youth_llm("S", n=10, seed=31, checkpoint=snaps[0])
     assert svc.last_resume_info["resumed_batches"] == 1
     assert len(df) == 10
+
+
+# ===========================================================================
+# 학교급·학년 템플릿 + 마찰 절제 (이슈 #40, `SA` v3) — T-S16 ~ T-S18
+#
+# 1단계 장면 생성 본문을 두 축으로 고쳤다. (1) 학교급·학년별 생활 맥락
+# 템플릿으로 장면이 학교급·학년 축을 통과하게 하고, (2) #36의 "마찰은 흔한
+# 경험" 문구를 "드문 일"로 되돌려 빈도·강도를 절제한다. `S`는 동결 조다.
+# ===========================================================================
+SCENE_GEN_S_SHA256 = (
+    "c6c4d293cad88ae93e11807598a1a5cf70d93500dc36a3ac773e3a70094658bb"
+)
+
+
+def test_scene_prompt_has_school_level_and_grade_templates():
+    """T-S16 — 세 학교급·학년 단계·세 생활 축이 1단계 본문에 있다."""
+    text = YOUTH_PROMPT_SCENE_GEN
+    assert "[학교급·학년별 생활 맥락]" in text
+    # 각 학교급이 자기 줄을 갖는다(한 줄 요약이 아니라 학교급별 블록).
+    for level in ("초등학교", "중학교", "고등학교"):
+        assert f"- {level}:" in text
+    # 같은 학교급 안에서도 학년 단계가 갈린다.
+    for stage in ("중간 학년", "마지막 학년", "초반 학년"):
+        assert stage in text
+    # 가정·학교·온라인 세 생활 축이 원칙으로 들어간다.
+    for token in ("가정에서는", "학교에서는", "온라인에서는"):
+        assert token in text
+    # 권리 존중 체감·자율성·참여를 장면에 통과시키는 지시.
+    for token in ("어떻게 듣고", "스스로 정할 수 있는 일", "의견이 어떻게 반영",
+                  "의견을 물을 때", "맡은 역할"):
+        assert token in text
+    # 템플릿을 그대로 옮기면 학교급 안 개인차가 죽는다 — 학생 조건에 맞게
+    # 바꾸라고 명시한다.
+    assert "그대로 옮겨 적지 말고" in text
+
+
+def test_scene_prompt_restrains_friction_frequency_and_intensity():
+    """T-S17 — 마찰은 드문 일로 절제하고 #36의 과보정 문구는 남기지 않는다."""
+    text = YOUTH_PROMPT_SCENE_GEN
+    # 빈도: 대부분 평온, 다섯 명 한 묶음에 한 명을 넘지 않는다.
+    assert "흔한 일이 아닙니다" in text
+    assert "마찰 없이 지나가" in text
+    assert "한 명을 넘지 않게" in text
+    assert "대개는 한 명도 없게" in text
+    # 강도: 가벼운 잔소리·짧은 다툼 수준으로 낮춘다.
+    assert "가벼운 잔소리" in text
+    assert "짧은 다툼" in text
+    assert "공격적인 언행으로 키우지 마세요" in text
+    # #36의 과보정 문구(전원 마찰 유도)는 사라진다.
+    assert "흔한 경험입니다" not in text
+    assert "빼지 마세요" not in text
+
+
+def test_s_scene_prompt_is_frozen_and_diverges_from_sa():
+    """T-S18 — `S` 동결본은 바이트 동일, `SA`는 새 본문을 쓴다."""
+    assert hashlib.sha256(
+        YOUTH_PROMPT_SCENE_GEN_S.encode("utf-8")).hexdigest() == SCENE_GEN_S_SHA256
+    assert scene_gen_text("S") == YOUTH_PROMPT_SCENE_GEN_S
+    assert scene_gen_text("s") == YOUTH_PROMPT_SCENE_GEN_S
+    assert scene_gen_text("SA") == YOUTH_PROMPT_SCENE_GEN
+    assert YOUTH_PROMPT_SCENE_GEN_S != YOUTH_PROMPT_SCENE_GEN
+
+    import random as _random
+    from core.youth_persona import sample_youth_personas
+
+    personas = sample_youth_personas(default_youth_dims(), 5, _random.Random(7))
+    s_prompt = build_scene_prompt(personas, "S")
+    sa_prompt = build_scene_prompt(personas, "SA")
+    assert s_prompt.startswith(YOUTH_PROMPT_SCENE_GEN_S)
+    assert sa_prompt.startswith(YOUTH_PROMPT_SCENE_GEN)
+    assert s_prompt != sa_prompt
+    # 동결본에는 새 템플릿이, 새 본문에는 동결본의 마찰 허용 문구가 없다.
+    assert "[학교급·학년별 생활 맥락]" not in s_prompt
+    assert "[학교급·학년별 생활 맥락]" in sa_prompt
+    assert "빼지 마세요" not in sa_prompt
+
+
+def test_scene_prompt_body_follows_the_arm_in_generation():
+    """T-S18b — 실행 경로에서도 `SA`는 새 본문, `S`는 동결본을 쓴다."""
+    _svc, _df, llm_sa = _run_youth_llm("SA", n=5)
+    assert all(p.startswith(YOUTH_PROMPT_SCENE_GEN)
+               for p in llm_sa.scene_prompts)
+    _svc, _df, llm_s = _run_youth_llm("S", n=5)
+    assert all(p.startswith(YOUTH_PROMPT_SCENE_GEN_S)
+               for p in llm_s.scene_prompts)
+    assert "[학교급·학년별 생활 맥락]" in llm_sa.scene_prompts[0]
+    assert "[학교급·학년별 생활 맥락]" not in llm_s.scene_prompts[0]
