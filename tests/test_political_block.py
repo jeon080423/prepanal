@@ -753,6 +753,15 @@ class TestReconcileMargin:
         assert after["더불어민주당"] == pytest.approx(MARGIN_ROW["더불어민주당"],
                                                       abs=2e-3)
 
+    def test_options_without_cell_mass_are_reported(self):
+        """마진에만 있고 셀에는 없는 보기는 만들지 않고 계측에 사유를 남긴다."""
+        table = self._table()
+        for cell in table["cells"]:
+            table["cells"][cell]["party"]["진보당"] = 0.0
+        new, info = reconcile_party_margin(table, CELL_WEIGHTS)
+        assert "진보당" in info["질량없는 보기"]
+        assert _weighted(new, CELL_WEIGHTS)["진보당"] == pytest.approx(0.0, abs=1e-9)
+
     def test_table_without_margin_is_untouched(self):
         table = self._table()
         table.pop("overall_party")

@@ -834,6 +834,10 @@ def reconcile_party_margin(table: dict | None, weights: dict | None = None,
         "반복": int(iterations),
         "최대편차": round(deviation, 4),
         "수렴": bool(deviation <= tol),
+        # 마진에는 있는데 어느 셀에도 질량이 없어 만들 수 없는 보기(창작 금지).
+        "질량없는 보기": [o for o in options
+                        if target[o] > 0
+                        and sum(w[c] * rows[c].get(o, 0.0) for c in rows) <= 0],
     }
     new_table["margin_reconcile"] = info
     return new_table, info
