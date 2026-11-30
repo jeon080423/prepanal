@@ -43,7 +43,8 @@ from .reserve_cap import summarize_cap_log
 from .strategies import (GenerationContext, get_strategy, select_strategy)
 from .youth_persona import (sample_youth_personas, youth_persona_to_text,
                             youth_profile_columns)
-from .youth_prompt import is_scene_variant, normalize_youth_prompt_variant
+from .youth_prompt import (is_scene_variant, normalize_youth_prompt_variant,
+                           scene_friction_plan)
 
 # ----------------------------------------------------------------------------
 # 설문 문항 관리
@@ -1116,6 +1117,10 @@ class GenerationService:
         youth_panel: list[dict] | None = None
         if is_youth:
             youth_panel = sample_youth_personas(persona_dims, n, rng)
+            # 이슈 #50: 묶음 마찰 배정을 학교급에 고르게 — 패널 전체 기준으로
+            # 계획을 한 번 계산해 두고 장면 1단계가 묶음 번호로 찾아 쓴다.
+            ctx.youth_panel = youth_panel
+            ctx.friction_slots = scene_friction_plan(youth_panel, batch_size)
 
         # 분기 규칙 컴파일 (문항 목록에서 한 번만 파싱 — 배치마다 반복하지 않음)
         questions_by_id = {q.get("id"): q for q in questions if q.get("id")}
