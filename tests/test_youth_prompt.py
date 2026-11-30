@@ -22,8 +22,11 @@
   T-S10 리포트 도구의 SA 인식·`--baseline`·병목선은 test_youth_ab_report.py
   T-S11 1단계 원칙 — 큰 사건 창작 금지 유지 + 일상적 마찰 허용 명시
   T-S16 1단계 — 학교급·학년 생활 맥락 템플릿(세 학교급·학년 단계·세 생활 축)
-  T-S17 1단계 — 마찰은 드문 일로 절제(#36 과보정 문구 부재)
+  T-S17 1단계 — 마찰은 비율 문구가 아니라 묶음 배정으로 정해진다
   T-S18 1단계 — `S` 동결본(SHA256) · `SA`와 문구 분리 · 실행 경로별 본문
+  T-S19 1단계 — 학교급별 대접 방향(초 > 중 > 고) 교정 문구
+  T-S20 1단계 — 묶음 마찰 배정 결정성·자리 회전·첫 번째 제외
+  T-S21 1단계 — 배정 블록은 `SA`에만 붙고 `S`는 바이트 동일
 
 A 블록 제거 교차 (이슈 #38, `S`):
   T-S12 S 블록 = 공통 접두 + S 전용 장면 근거(2단계) — A 본문·A 참조 문구 0건
@@ -53,8 +56,11 @@ from core.youth_prompt import (YOUTH_PROMPT_A, YOUTH_PROMPT_BLOCKS,
                                YOUTH_PROMPT_SCENE_GEN_S, YOUTH_PROMPT_SCENE_USE,
                                YOUTH_PROMPT_SHARED,
                                YOUTH_PROMPT_VARIANT_NAMES, YOUTH_SCENE_VARIANTS,
+                               YOUTH_SCENE_FRICTION_ORDINALS,
+                               YOUTH_SCENE_FRICTION_PERIOD,
                                YOUTH_SCENE_MAX_CHARS, build_scene_prompt,
                                is_scene_variant, normalize_youth_prompt_variant,
+                               scene_friction_block, scene_friction_slot,
                                scene_gen_text, validate_scenes,
                                youth_prompt_block)
 
@@ -800,14 +806,17 @@ def test_scene_prompt_has_school_level_and_grade_templates():
     assert "그대로 옮겨 적지 말고" in text
 
 
-def test_scene_prompt_restrains_friction_frequency_and_intensity():
-    """T-S17 — 마찰은 드문 일로 절제하고 #36의 과보정 문구는 남기지 않는다."""
+def test_scene_prompt_assigns_friction_by_batch_rule():
+    """T-S17 — 마찰은 비율 문구가 아니라 묶음 배정으로 정해진다(이슈 #42).
+
+    "다섯 명에 한 명을 넘지 않게, 대개는 없게" 같은 비율 문구는 실행마다 0으로
+    수렴했으므로, 어느 학생에 넣을지를 배정 블록이 지정한다.
+    """
     text = YOUTH_PROMPT_SCENE_GEN
-    # 빈도: 대부분 평온, 다섯 명 한 묶음에 한 명을 넘지 않는다.
+    # 본문은 마찰이 드문 일임을 밝히고, 배정 블록을 가리킨다.
     assert "흔한 일이 아닙니다" in text
-    assert "마찰 없이 지나가" in text
-    assert "한 명을 넘지 않게" in text
-    assert "대개는 한 명도 없게" in text
+    assert "[묶음 내 마찰 배정]" in text
+    assert "배정에서 빠진 학생" in text
     # 강도: 가벼운 잔소리·짧은 다툼 수준으로 낮춘다.
     assert "가벼운 잔소리" in text
     assert "짧은 다툼" in text
@@ -815,6 +824,9 @@ def test_scene_prompt_restrains_friction_frequency_and_intensity():
     # #36의 과보정 문구(전원 마찰 유도)는 사라진다.
     assert "흔한 경험입니다" not in text
     assert "빼지 마세요" not in text
+    # 비율 문구로 되돌아가면 다시 0으로 수렴한다 — 비율 어구를 두지 않는다.
+    assert "대개는 한 명도 없게" not in text
+    assert "한 명을 넘지 않게" not in text
 
 
 def test_s_scene_prompt_is_frozen_and_diverges_from_sa():
@@ -851,3 +863,94 @@ def test_scene_prompt_body_follows_the_arm_in_generation():
                for p in llm_s.scene_prompts)
     assert "[학교급·학년별 생활 맥락]" in llm_sa.scene_prompts[0]
     assert "[학교급·학년별 생활 맥락]" not in llm_s.scene_prompts[0]
+
+
+# ===========================================================================
+# 학교급 대접 방향 교정 + 묶음 마찰 배정 (이슈 #42, `SA` v4) — T-S19 ~ T-S21
+# ===========================================================================
+def test_scene_prompt_fixes_school_level_warmth_direction():
+    """T-S19 — 가정·학교에서 말을 들어주는 정도가 초 > 중 > 고로 기운다."""
+    text = YOUTH_PROMPT_SCENE_GEN
+    # 원칙 1줄: 학교급이 올라갈수록 옅어진다 + 자율성과 다른 축임을 못박는다.
+    assert "학교급이 올라갈수록 옅어집니다" in text
+    assert "스스로 정하는 일의 많고 적음으로" in text
+    assert "정하지 마세요" in text
+    # 학교급별 서술에서 방향이 드러난다 — 초등은 듣기·칭찬, 고등은 압박·간섭.
+    text_ele = text.split("- 초등학교:", 1)[1].split("- 중학교:", 1)[0]
+    assert "끝까지 듣고" in text_ele
+    assert "칭찬" in text_ele
+    text_high = text.split("- 고등학교:", 1)[1].split("[출력 형식]", 1)[0]
+    assert "간섭" in text_high
+    assert "성적" in text_high
+    # 온라인 서술은 손대지 않는다(직전 실행에서 방향이 맞았다).
+    assert "온라인에서는 공부 정보를 찾고" in text_high
+    # 스스로 정하는 일이 늘어난다는 서술만으로 대접을 올리지 않게 한다.
+    assert "스스로 정하는 일은 늘지만 진로는 부모·학교와 함께 정합니다" in text_high
+
+
+def test_friction_slot_is_deterministic_and_rotates():
+    """T-S20 — 배정은 규칙으로 정해지고 첫 번째 학생은 쓰지 않는다."""
+    assert YOUTH_SCENE_FRICTION_PERIOD >= 1
+    size = 5
+    slots = [scene_friction_slot(i, size) for i in range(12)]
+    # 모든 값이 2..size 안에 있다 (첫 번째 학생 제외).
+    assert all(s is not None and 2 <= s <= size for s in slots)
+    # 자리가 회전한다 — 같은 자리에 몰리지 않는다.
+    assert len(set(slots)) == size - 1
+    # 결정적이다 — 같은 묶음 번호는 늘 같은 자리.
+    assert [scene_friction_slot(i, size) for i in range(12)] == slots
+    # 크기가 둘 미만이면 배정하지 않는다.
+    assert scene_friction_slot(0, 1) is None
+    assert scene_friction_slot(0, 0) is None
+    # (배정 주기 2로 두면 두 묶음에 한 번만 배정된다 — 다음 판 상수 실험용.)
+    if YOUTH_SCENE_FRICTION_PERIOD == 2:
+        assert slots[1] is None
+
+
+def test_friction_block_names_one_student_and_leaves_others_calm():
+    """T-S20b — 배정 블록은 한 명만 지목하고 나머지는 평온하게 쓴다."""
+    block = scene_friction_block(0, 5)
+    assert block.startswith("[묶음 내 마찰 배정]")
+    ordinal = YOUTH_SCENE_FRICTION_ORDINALS[scene_friction_slot(0, 5) - 1]
+    assert f"{ordinal} 번째 학생 한 명에게만" in block
+    assert "나머지 학생의 장면에는 마찰·갈등·언성을 넣지 말고" in block
+    assert "한 문장 이내" in block
+    assert "공격적인 언행이나 모욕으로 키우지 마세요" in block
+    # 숫자는 쓰지 않는다(프롬프트 누설 가드·프로필 줄 탐지 보호).
+    assert re.findall(r"\d", block) == []
+
+
+def test_friction_block_is_sa_only_and_s_prompt_is_byte_identical():
+    """T-S21 — `S` 동결 프롬프트에는 배정 블록이 붙지 않는다."""
+    import random as _random
+    from core.youth_persona import sample_youth_personas
+    from core.youth_prompt import _scene_profile_line
+
+    personas = sample_youth_personas(default_youth_dims(), 5, _random.Random(11))
+    s_prompt = build_scene_prompt(personas, "S", 3)
+    expected_s = (f"{YOUTH_PROMPT_SCENE_GEN_S}\n\n[학생 프로필]\n"
+                  + "\n".join(_scene_profile_line(i + 1, p)
+                              for i, p in enumerate(personas)))
+    assert s_prompt == expected_s
+    assert "[묶음 내 마찰 배정]" not in s_prompt
+    # 프로필 줄 뒤에 아무 블록도 붙지 않는다 — 마지막 줄이 프로필이다.
+    assert s_prompt.splitlines()[-1].startswith("5. ")
+
+    sa0 = build_scene_prompt(personas, "SA", 0)
+    sa1 = build_scene_prompt(personas, "SA", 1)
+    assert sa0.startswith(YOUTH_PROMPT_SCENE_GEN)
+    assert "[묶음 내 마찰 배정]" in sa0 and "[묶음 내 마찰 배정]" in sa1
+    # 묶음이 다르면 배정 자리가 달라 프롬프트도 달라진다(캐시 키 분리).
+    assert sa0 != sa1
+
+
+def test_generation_path_passes_batch_index_to_scene_prompt():
+    """T-S21b — 실행 경로가 묶음 순서를 넘겨 배정이 묶음마다 바뀐다."""
+    _svc, df, llm = _run_youth_llm("SA", n=10)
+    assert len(llm.scene_prompts) == 2
+    first, second = llm.scene_prompts
+    assert "[묶음 내 마찰 배정]" in first and "[묶음 내 마찰 배정]" in second
+    assert first != second
+    assert "두 번째 학생 한 명에게만" in first       # 묶음 0 → 두 번째
+    assert "세 번째 학생 한 명에게만" in second      # 묶음 1 → 세 번째
+    assert "장면" in df.columns

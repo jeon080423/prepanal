@@ -1162,6 +1162,9 @@ class GenerationService:
             resume_status = "resumed" if resume_from else "fresh"
             for b in range(total_batches):
                 bsize = min(batch_size, n - b * batch_size)
+                # 장면 1단계의 묶음 마찰 배정(이슈 #42)이 묶음 순서를 읽는다.
+                # 재개 재생성도 같은 값을 받아 장면 프롬프트·캐시 키가 같다.
+                ctx.batch_index = b
                 if persona_source == "nemotron":
                     personas = nemotron_panel[b * batch_size:(b + 1) * batch_size]
                     ctx.nemotron_records = personas
