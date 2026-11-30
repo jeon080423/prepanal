@@ -758,7 +758,7 @@ def build_report(arms: dict[str, Path], questions: list[dict],
         decision = dict(decision)
         decision["교차 진단"] = cross_arms
         decision["사유"] = (
-            decision["사유"] + f" 교차 진단 조({', '.join(cross_arms)})는 "
+            decision["사유"] + f" · 교차 진단 조({', '.join(cross_arms)})는 "
             "A 블록 제거 효과 분리용이므로 채택 판단에서 제외했다.")
     # 선택된 조가 장면 조이고 병목선을 못 넘었으면 채택이 아니라 재실행 대상이다.
     chosen = next((j for j in judgements
@@ -1025,6 +1025,7 @@ def write_xlsx(report: dict, path: str | Path) -> Path:
             "자격": "기준선" if j is None else ("통과" if j["자격"] else "탈락"),
             "병목선": "—" if j is None or not j.get("병목선 대상")
             else _mark(j.get("병목선")),
+            "교차 진단": "진단 조" if j is not None and j.get("교차 진단") else "",
             "60명 미리보기": "—" if j is None or not j.get("병목선 대상")
             else _mark(j.get("미리보기")),
             "선택": "◀" if report["결정"]["선택"] == name else "",
@@ -1045,6 +1046,8 @@ def write_xlsx(report: dict, path: str | Path) -> Path:
         {"항목": "기준선", "값": report["기준선"]},
         {"항목": "애매(재실행 필요)", "값": "예" if report["결정"]["애매"] else "아니오"},
         {"항목": "반복 대상", "값": ", ".join(report["결정"]["재실행"]) or "없음"},
+        {"항목": "교차 진단 조(선택 제외)",
+         "값": ", ".join(report["결정"].get("교차 진단") or []) or "없음"},
         {"항목": "4점 문항", "값": ", ".join(report["4점 문항"])},
         {"항목": "안전 문항", "값": ", ".join(report["안전 문항"])},
         {"항목": "부정 감시 문항", "값": ", ".join(report["부정 감시 문항"])},
