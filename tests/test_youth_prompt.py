@@ -22,6 +22,12 @@
   T-S10 리포트 도구의 SA 인식·`--baseline`·병목선은 test_youth_ab_report.py
   T-S11 1단계 원칙 — 큰 사건 창작 금지 유지 + 일상적 마찰 허용 명시
 
+A 블록 제거 교차 (이슈 #38, `S`):
+  T-S12 S 블록 = 공통 접두 + S 전용 장면 근거(2단계) — A 본문·A 참조 문구 0건
+  T-S13 S도 배치당 장면 1콜 + 분포 1콜이고 `장면` 열이 붙는다
+  T-S14 조 간 체크포인트 차단 — A·SA 체크포인트를 S로 이어받지 않고 S는 자기를 이어받는다
+  T-S15 리포트 도구의 S 인식·교차 진단 표시·선택 제외는 test_youth_ab_report.py
+
 `ADULT_GOLDEN_SHA256`(test_youth_mode_isolation)는 fake LLM이 프롬프트를
 무시하므로 프롬프트 변경을 잡지 못한다. 그래서 프롬프트 불변은 여기
 `ADULT_PROMPT_SHA256`(문자열 해시)으로 따로 못박는다.
@@ -39,12 +45,13 @@ from core.services import GenerationService, build_checkpoint_fingerprint
 from core.strategies import (GenerationContext, _build_dist_prompt,
                              _cache_key, build_dist_prompt)
 from core.youth_persona import default_youth_dims
-from core.youth_prompt import (YOUTH_PROMPT_BLOCKS, YOUTH_PROMPT_SCENE_GEN,
-                               YOUTH_PROMPT_SCENE_USE,
-                               YOUTH_PROMPT_VARIANT_NAMES, YOUTH_SCENE_MAX_CHARS,
-                               build_scene_prompt, is_scene_variant,
-                               normalize_youth_prompt_variant, validate_scenes,
-                               youth_prompt_block)
+from core.youth_prompt import (YOUTH_PROMPT_A, YOUTH_PROMPT_BLOCKS,
+                               YOUTH_PROMPT_S_SCENE_USE, YOUTH_PROMPT_SCENE_GEN,
+                               YOUTH_PROMPT_SCENE_USE, YOUTH_PROMPT_SHARED,
+                               YOUTH_PROMPT_VARIANT_NAMES, YOUTH_SCENE_VARIANTS,
+                               YOUTH_SCENE_MAX_CHARS, build_scene_prompt,
+                               is_scene_variant, normalize_youth_prompt_variant,
+                               validate_scenes, youth_prompt_block)
 
 # ----------------------------------------------------------------------------
 # 픽스처
@@ -144,7 +151,7 @@ def test_adult_prompt_is_byte_identical_and_sha_fixed():
 def test_adult_prompt_unaffected_by_variant_field():
     """성인 컨텍스트에 변형 이름이 남아 있어도 프롬프트는 그대로다."""
     base = _adult_prompt("off")
-    for variant in ("A", "B", "C", "SA"):
+    for variant in ("A", "B", "C", "S", "SA"):
         assert _adult_prompt(variant) == base
 
 
@@ -157,7 +164,7 @@ def test_adult_prompt_has_no_block_markers():
 # ----------------------------------------------------------------------------
 # T2 — 성인 + 비-off → ValueError (조용한 누설 금지)
 # ----------------------------------------------------------------------------
-@pytest.mark.parametrize("variant", ["A", "B", "C", "SA"])
+@pytest.mark.parametrize("variant", ["A", "B", "C", "S", "SA"])
 def test_adult_generation_rejects_experimental_variant(variant):
     svc = GenerationService()
     with pytest.raises(ValueError):
@@ -214,7 +221,7 @@ def test_youth_off_generation_uses_current_prompt():
 # ----------------------------------------------------------------------------
 # T4 — 청소년 + A/B/C → 블록 부착 · 누설 0건
 # ----------------------------------------------------------------------------
-@pytest.mark.parametrize("variant", ["A", "B", "C", "SA"])
+@pytest.mark.parametrize("variant", ["A", "B", "C", "S", "SA"])
 def test_youth_variant_attaches_block(variant):
     base = _build_dist_prompt(YOUTH_QUESTIONS, YOUTH_PROFILES)
     prompt = _youth_prompt(variant)
@@ -223,7 +230,7 @@ def test_youth_variant_attaches_block(variant):
     assert "청소년 프로필 축 읽기" in prompt
 
 
-@pytest.mark.parametrize("variant", ["A", "B", "C", "SA"])
+@pytest.mark.parametrize("variant", ["A", "B", "C", "S", "SA"])
 def test_youth_block_has_no_digits_and_no_forbidden_tokens(variant):
     block = YOUTH_PROMPT_BLOCKS[variant]
     assert block
@@ -273,7 +280,7 @@ def test_youth_off_fingerprint_has_no_variant_key():
     assert fp == legacy
 
 
-@pytest.mark.parametrize("variant", ["A", "B", "C", "SA"])
+@pytest.mark.parametrize("variant", ["A", "B", "C", "S", "SA"])
 def test_youth_variant_fingerprint_adds_key(variant):
     common = dict(questions=YOUTH_QUESTIONS, n=10, batch_size=5, seed=11,
                   provider_id="fake", model="fake-model",
@@ -330,7 +337,7 @@ def test_youth_checkpoint_is_not_resumed_across_variants():
 # T6 — 캐시 키: 변형이 다르면 추출 프롬프트(=캐시 키)가 다르다
 # ----------------------------------------------------------------------------
 def test_cache_key_differs_by_variant():
-    prompts = {v: _youth_prompt(v) for v in ("off", "A", "B", "C", "SA")}
+    prompts = {v: _youth_prompt(v) for v in ("off", "A", "B", "C", "S", "SA")}
     keys = {v: _cache_key("fake", "fake-model", p) for v, p in prompts.items()}
     assert len(set(keys.values())) == len(keys)
 
@@ -437,8 +444,9 @@ def _run_youth_llm(variant: str, n: int = 5, seed: int = 7, llm=None, **kwargs):
 def test_scene_feature_leaves_adult_and_youth_off_prompts_unchanged():
     adult = _adult_prompt("off")
     assert hashlib.sha256(adult.encode("utf-8")).hexdigest() == ADULT_PROMPT_SHA256
-    # 성인 컨텍스트에 SA가 남아 있어도 문자열은 그대로다.
+    # 성인 컨텍스트에 SA·S가 남아 있어도 문자열은 그대로다.
     assert _adult_prompt("SA") == adult
+    assert _adult_prompt("S") == adult
     # 청소년 off는 현행 프롬프트 그대로(장면 블록·문구 없음).
     base = _build_dist_prompt(YOUTH_QUESTIONS, YOUTH_PROFILES)
     assert _youth_prompt("off") == base
@@ -450,7 +458,8 @@ def test_scene_feature_leaves_adult_and_youth_off_prompts_unchanged():
 # ---------------------------------------------------------------------------
 def test_scene_prompt_texts_have_no_digits_or_leak_tokens():
     for text in (YOUTH_PROMPT_SCENE_GEN, YOUTH_PROMPT_SCENE_USE,
-                 YOUTH_PROMPT_BLOCKS["SA"]):
+                 YOUTH_PROMPT_S_SCENE_USE, YOUTH_PROMPT_BLOCKS["SA"],
+                 YOUTH_PROMPT_BLOCKS["S"]):
         assert text
         assert re.findall(r"\d", text) == []
         hits = [tok for tok in FORBIDDEN_TOKENS if tok in text]
@@ -482,9 +491,11 @@ def test_scene_use_block_is_added_on_top_of_a():
     assert sa == f"{a}\n\n{YOUTH_PROMPT_SCENE_USE}"
 
 
-def test_is_scene_variant_flags_only_sa():
-    assert is_scene_variant("SA") is True
-    assert is_scene_variant("sa") is True
+def test_is_scene_variant_flags_scene_arms():
+    # 장면 2단계를 쓰는 조는 SA와 S 둘뿐이다(이슈 #34·#38).
+    assert YOUTH_SCENE_VARIANTS == frozenset({"SA", "S"})
+    for name in ("SA", "sa", "S", "s"):
+        assert is_scene_variant(name) is True
     for other in ("off", "A", "B", "C", "", None):
         assert is_scene_variant(other) is False
     with pytest.raises(ValueError):
@@ -666,3 +677,86 @@ def test_scene_prompt_names_school_level_and_grade_per_respondent():
     for scene_prompt in llm.scene_prompts:
         assert "학교급: " in scene_prompt
         assert "학년: " in scene_prompt
+
+
+# ===========================================================================
+# A 블록 제거 교차 (이슈 #38, `S`) — T-S12 ~ T-S14
+#
+# `S`는 `SA`와 같은 1단계 장면 생성·2단계 분포추출을 쓰되 A 블록만 뺀
+# 진단 조다. 아래 검사는 그 “A만 빠졌다”를 문자열·호출 수·지문으로 못박는다.
+# ===========================================================================
+def test_cross_s_block_is_shared_plus_scene_use_without_a():
+    s = YOUTH_PROMPT_BLOCKS["S"]
+    assert s == f"{YOUTH_PROMPT_SHARED}\n\n{YOUTH_PROMPT_S_SCENE_USE}"
+    assert s.startswith(YOUTH_PROMPT_SHARED)
+    # A 본문은 한 글자도 들어가지 않는다 — '전제 금지' 압박이 빠진다.
+    assert YOUTH_PROMPT_A not in s
+    assert "응답 태도" not in s            # A 블록 제목
+    assert "전제하지 마세요" not in s       # A의 '전제 금지' 문구
+    # A가 없으므로 A와의 화해 문구도 붙지 않는다(참조가 성립하지 않는다).
+    assert "앞에서" not in s
+    assert YOUTH_PROMPT_SCENE_USE not in s
+
+
+def test_cross_s_differs_from_sa_by_the_a_block_only():
+    s = YOUTH_PROMPT_BLOCKS["S"]
+    sa = YOUTH_PROMPT_BLOCKS["SA"]
+    # 공통 접두는 같다 — 두 조의 차이는 A와 그에 대한 화해 문구로 한정된다.
+    assert s.startswith(YOUTH_PROMPT_SHARED)
+    assert sa.startswith(YOUTH_PROMPT_SHARED)
+    assert s != sa
+    # 두 조 모두 장면을 근거로 쓰라는 지시의 공통 부분은 갖는다.
+    for token in ("장면에 적힌 이 학생의 경험",
+                  "일반 인상으로 채우지 마세요"):
+        assert token in s and token in sa
+    assert YOUTH_PROMPT_A in sa
+    assert YOUTH_PROMPT_A not in s
+
+
+def test_cross_s_is_registered_in_config():
+    assert config.YOUTH_PROMPT_VARIANTS["S"] == "장면 2단계 (A 제거)"
+    assert normalize_youth_prompt_variant("s") == "S"
+    assert normalize_youth_prompt_variant(" S ") == "S"
+    assert is_scene_variant("S") is True
+
+
+# ---------------------------------------------------------------------------
+# T-S13 — 배치당 장면 1콜 + 분포 1콜, '장면' 열, 5단계 메타
+# ---------------------------------------------------------------------------
+def test_cross_s_makes_one_scene_and_one_dist_call_per_batch():
+    svc, df, llm = _run_youth_llm("S", n=6)     # 5 + 1 → 2배치
+    assert llm.scene_calls == 2
+    assert llm.dist_calls == 2
+    assert "[하루 장면]" in llm.dist_prompts[0]
+    assert YOUTH_PROMPT_S_SCENE_USE in llm.dist_prompts[0]
+    assert YOUTH_PROMPT_A not in llm.dist_prompts[0]
+    assert svc.last_gen_meta["청소년 프롬프트 변형"] == "S · 장면 2단계 (A 제거)"
+    assert svc.last_gen_meta["2단계 장면"] == "사용"
+
+
+def test_cross_s_adds_scene_column():
+    _svc, df, _llm = _run_youth_llm("S", n=5)
+    cols = df.columns.tolist()
+    assert "장면" in cols
+    profile_cols = [c for c in cols if c.startswith("프로필_")]
+    assert cols.index("장면") == len(profile_cols)     # 프로필 바로 뒤
+    assert df["장면"].map(lambda v: bool(str(v).strip())).all()
+
+
+# ---------------------------------------------------------------------------
+# T-S14 — 지문: A·SA 체크포인트로 S 재개 차단, S는 S 재개 허용
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("other", ["A", "SA"])
+def test_cross_s_checkpoint_is_not_resumed_from_other_arms(other):
+    snaps: list = []
+    _run_youth_llm(other, n=10, seed=31, checkpoint_cb=snaps.append)
+    with pytest.raises(ValueError):
+        _run_youth_llm("S", n=10, seed=31, checkpoint=snaps[0])
+
+
+def test_cross_s_checkpoint_resumes_itself():
+    snaps: list = []
+    _run_youth_llm("S", n=10, seed=31, checkpoint_cb=snaps.append)
+    svc, df, _ = _run_youth_llm("S", n=10, seed=31, checkpoint=snaps[0])
+    assert svc.last_resume_info["resumed_batches"] == 1
+    assert len(df) == 10

@@ -67,9 +67,13 @@ MISSING_TOKENS = {"", "nan", "none", "null", "na", "-"}
 # 사전 등록 규칙 (설계 §4.2·§5.5) — 실행 전에 고정. 이 값은 '기준'이지 실측이 아니다.
 # ---------------------------------------------------------------------------
 # `SA` = A 블록 + 장면 생성 2단계 (이슈 #34). 2단계 고유선(병목선)은 이 조에만 건다.
-ARMS_ORDER = ("off", "A", "B", "C", "SA")
-INTERVENTION_ORDER = ("A", "B", "C", "SA")   # 동률이면 개입이 작은 순
-SCENE_ARMS = ("SA",)             # 1단계 장면 생성 + 2단계 분포추출 조
+ARMS_ORDER = ("off", "A", "B", "C", "S", "SA")
+INTERVENTION_ORDER = ("A", "B", "C", "S", "SA")   # 동률이면 개입이 작은 순
+SCENE_ARMS = ("SA", "S")         # 1단계 장면 생성 + 2단계 분포추출 조
+# A 블록만 빼고 장면 2단계를 단독 검증하는 교차 진단 조 (이슈 #38).
+# 안전선·병목선·미리보기는 같은 규칙으로 계산하되 최종 선택(채택) 대상에서는
+# 뺀다 — A가 올린 수준이 함께 빠질 수 있어 S 단독으로 채택을 정할 수 없다.
+CROSS_ARMS = ("S",)
 
 SAFE_MAE_DELTA_MAX = 10.0        # 1(a) Q4·Q5 MAE 악화 허용 폭 (%p)
 NEG_SUM_DELTA_MAX = 8.0          # 1(b) 부정 보기 합 증가 허용 폭 (%p)
@@ -468,8 +472,9 @@ def judge_arm(metrics: dict, base: dict, safe_qids: list[str],
     """조 1개의 판정 — 안전선(필수)·효과선·분화선·질서선 (+장면 조는 병목선).
 
     `base`는 비교 기준선 조(`--baseline`, 기본 `off`)의 metrics다.
-    `scene_mode`가 True인 조(SA)에만 2단계 고유선(병목선 (d)(e))과
+    `scene_mode`가 True인 조(SA·S)에만 2단계 고유선(병목선 (d)(e))과
     60명 미리보기(§4.3 G2)를 건다 — 다른 조에는 해당 없음(None)이다.
+    교차 진단 조(`CROSS_ARMS`)는 `교차 진단`이 True로 표시된다.
     """
     notes: list[str] = []
 
@@ -618,6 +623,7 @@ def judge_arm(metrics: dict, base: dict, safe_qids: list[str],
         "질서선": order_ok,
         "병목선": bottleneck_ok,
         "병목선 대상": bool(scene_mode),
+        "교차 진단": metrics["조"] in CROSS_ARMS,
         "병목선 d": bottleneck_d, "병목선 e": bottleneck_e,
         "부정 합 평균 변화": tail_delta,
         "Q MAE 변화": q_mae_deltas,
@@ -731,13 +737,29 @@ def build_report(arms: dict[str, Path], questions: list[dict],
     scene_arm_names = [m for m in arms if m in SCENE_ARMS]
     if scene_arm_names and "A" in arms and base_name != "A":
         warnings.append(
-            "장면 조(SA)의 기준선은 A 조입니다 — `--baseline A`로 "
-            "비교해야 1단계 추가 효과가 분리됩니다.")
+            f"장면 조({'·'.join(scene_arm_names)})의 기준선은 A 조입니다 — "
+            "`--baseline A`로 비교해야 1단계 추가 효과가 분리됩니다.")
     judgements = [judge_arm(metrics[n], base, safe_qids, neg_qids,
                            scene_mode=(n in SCENE_ARMS))
                   for n in [m for m in ARMS_ORDER if m in metrics
                             and m != base_name]]
-    decision = select(judgements)
+    # 교차 진단 조(`S`)는 판정만 남기고 선택(채택) 후보에서는 뺀다 — A 블록을
+    # 뺀 조라 A가 올린 수준이 함께 빠질 수 있어 단독으로 채택을 정할 수 없다.
+    candidates = [j for j in judgements if not j.get("교차 진단")]
+    cross_arms = [j["조"] for j in judgements if j.get("교차 진단")]
+    if candidates:
+        decision = select(candidates)
+    else:
+        decision = {"선택": None,
+                    "사유": ("채택 후보 조가 없다 — 교차 진단 조만 들어왔다"
+                             "(S는 원인 분리용이라 채택 대상이 아니다)."),
+                    "애매": False, "재실행": [], "순위": []}
+    if cross_arms:
+        decision = dict(decision)
+        decision["교차 진단"] = cross_arms
+        decision["사유"] = (
+            decision["사유"] + f" 교차 진단 조({', '.join(cross_arms)})는 "
+            "A 블록 제거 효과 분리용이므로 채택 판단에서 제외했다.")
     # 선택된 조가 장면 조이고 병목선을 못 넘었으면 채택이 아니라 재실행 대상이다.
     chosen = next((j for j in judgements
                    if j["조"] == decision.get("선택")), None)
@@ -840,6 +862,11 @@ def render_markdown(report: dict) -> str:
     if decision["순위"]:
         lines.append(f"- 자격 안 순위(효과선 → 분화 → 개입 작은 순): "
                      f"{' > '.join(decision['순위'])}")
+    if decision.get("교차 진단"):
+        lines.append(
+            f"- 교차 진단 조({', '.join(decision['교차 진단'])})는 채택 후보가 "
+            "아니라 A 블록 제거 효과를 분리하는 진단 조다 — SA와 함께 읽고, "
+            "S만 보고 채택하지 않는다.")
     lines.append("")
 
     # 2-1. 장면 2단계 고유선 (병목선·60명 미리보기)
@@ -856,7 +883,8 @@ def render_markdown(report: dict) -> str:
                               (j.get("Q MAE 변화") or "").items()
                               if v is not None) if j.get("Q MAE 변화") else "—"
             lines.append(
-                f"| {j['조']} | {_signed(j.get('부정 합 평균 변화'))} | {q_mae} | "
+                f"| {j['조']}{' (교차 진단)' if j.get('교차 진단') else ''} "
+                f"| {_signed(j.get('부정 합 평균 변화'))} | {q_mae} | "
                 f"{_mark(j.get('병목선'))} | "
                 f"{_mark(j.get('미리보기'))} "
                 f"{', '.join(j.get('미리보기 지표') or [])} |")

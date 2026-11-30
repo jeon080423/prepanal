@@ -399,6 +399,8 @@ YOUTH_TEXT_MAX_CHARS = 200
 
 # 남기고 제거한다(설계 §7.1).
 
+# S는 A 블록을 뺀 장면 2단계 교차 진단(이슈 #38)이다.
+
 YOUTH_PROMPT_VARIANTS = {
 
     "off": "기준선 (현행)",
@@ -410,6 +412,8 @@ YOUTH_PROMPT_VARIANTS = {
     "C": "A+B 결합 + 장면 근거",
 
     "SA": "A + 장면 2단계",
+
+    "S": "장면 2단계 (A 제거)",
 }
 
 YOUTH_PROMPT_VARIANT_DEFAULT = "off"
