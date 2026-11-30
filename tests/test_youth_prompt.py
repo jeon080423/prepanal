@@ -29,6 +29,7 @@
   T-S21 1단계 — 배정 블록은 `SA`에만 붙고 `S`는 바이트 동일
   T-S22 1단계 — 마찰 배정 주기 10%(두 묶음에 한 번)
   T-S23 1단계 — 학교급 서술 재배분(초 따뜻함·중등은 고등보다 부드럽게)
+  T-S24 1단계 — 중등 학교 축 누르기·고등 과냉 완화
 
 A 블록 제거 교차 (이슈 #38, `S`):
   T-S12 S 블록 = 공통 접두 + S 전용 장면 근거(2단계) — A 본문·A 참조 문구 0건
@@ -1009,3 +1010,37 @@ def test_scene_prompt_rebalances_warmth_across_school_levels():
     assert "기대와 간섭" in text_high
     # 중등 서술은 "대화가 줄고 하던 이야기로 돌아간다"는 #42의 차가운 문구를 쓰지 않는다.
     assert "하던 이야기로 돌아가는 일이 생깁니다" not in text_mid
+
+
+# ===========================================================================
+# 중학교 학교 축 누르기 + 고등 과냉 완화 (이슈 #46, `SA` v6) — T-S24
+# ===========================================================================
+def test_scene_prompt_presses_middle_school_axis_and_relieves_high_school():
+    """T-S24 — 중등은 학교 축만 눌러 초등 아래로, 고등은 기본 배려가 남는 수준으로."""
+    text = YOUTH_PROMPT_SCENE_GEN
+    text_ele = text.split("- 초등학교:", 1)[1].split("- 중학교:", 1)[0]
+    text_mid = text.split("- 중학교:", 1)[1].split("- 고등학교:", 1)[0]
+    text_high = text.split("- 고등학교:", 1)[1].split("[출력 형식]", 1)[0]
+
+    # 원칙 — 최상급을 빼고 "옅어지는 것은 다정함이지 배려가 아니다"를 못박는다.
+    assert "가장 서운한 쪽으로" not in text
+    assert "옅어지는 것은 다정함이지" in text
+    assert "무시하거나 함부로 대하지 않고" in text
+
+    # 중등 학교 축 — 초등과 겹치는 따뜻한 학교 묘사를 빼고 기준·규칙 중심으로.
+    assert "그래도 손을 들면 들어주고 잘한 점을 짚어 주는 일이 있습니다" not in text_mid
+    assert "교칙과 수행평가·성적 기준을 분명히 밝히고" in text_mid
+    assert "받아들여지는 것은 기준과 결과에 달려 있어" in text_mid
+    assert "초등학교처럼 다정하게 칭찬하고 격려해 주는 자리는 줄어듭니다" in text_mid
+    # 초등은 학교에서도 여전히 끝까지 듣고 칭찬한다 — 중등이 그보다 옅다.
+    assert ("손을 들어 말하면 끝까지 들어주고 잘한 점을 반 전체 앞에서"
+            " 짚어 주기도 합니다") in text_ele
+
+    # 중등 가정 축은 그대로 따뜻하다 (학교 축만 눌렀다).
+    assert "하루를 물어보고 말을 꺼내면 들어주며" in text_mid
+    assert "달래 주고 함께 방법을 찾아 주는 편입니다" in text_mid
+
+    # 고등 — 가족이 무시하지 않고 기본 배려가 남는다. 학교 축은 성적·진학 중심 유지.
+    assert "말을 끊거나 무시하지 않고" in text_high
+    assert "힘들어하면 알아봐 주고" in text_high
+    assert "교사가 성적과 진학을 앞세워 지시하고" in text_high
