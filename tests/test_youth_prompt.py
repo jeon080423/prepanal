@@ -58,6 +58,7 @@ from core.youth_persona import default_youth_dims
 from core.youth_prompt import (YOUTH_PROMPT_A, YOUTH_PROMPT_BLOCKS,
                                YOUTH_PROMPT_S_SCENE_USE, YOUTH_PROMPT_SCENE_GEN,
                                YOUTH_PROMPT_SCENE_GEN_S, YOUTH_PROMPT_SCENE_USE,
+                               YOUTH_PROMPT_SCENE_USE_HOME,
                                YOUTH_PROMPT_SHARED,
                                YOUTH_PROMPT_VARIANT_NAMES, YOUTH_SCENE_VARIANTS,
                                YOUTH_SCENE_FRICTION_ORDINALS,
@@ -475,7 +476,8 @@ def test_scene_feature_leaves_adult_and_youth_off_prompts_unchanged():
 # ---------------------------------------------------------------------------
 def test_scene_prompt_texts_have_no_digits_or_leak_tokens():
     for text in (YOUTH_PROMPT_SCENE_GEN, YOUTH_PROMPT_SCENE_USE,
-                 YOUTH_PROMPT_S_SCENE_USE, YOUTH_PROMPT_BLOCKS["SA"],
+                 YOUTH_PROMPT_S_SCENE_USE, YOUTH_PROMPT_SCENE_USE_HOME,
+                 YOUTH_PROMPT_BLOCKS["SA"],
                  YOUTH_PROMPT_BLOCKS["S"]):
         assert text
         assert re.findall(r"\d", text) == []
@@ -503,7 +505,12 @@ def test_scene_use_block_is_added_on_top_of_a():
     # A 블록은 한 글자도 고치지 않고 그대로 앞에 온다.
     assert sa.startswith(a)
     assert YOUTH_PROMPT_SCENE_USE in sa
-    assert sa == f"{a}\n\n{YOUTH_PROMPT_SCENE_USE}"
+    # 가정 상위 보기 보정 블록(#58)이 장면 근거 블록 **뒤에** 붙는다.
+    assert sa == (f"{a}\n\n{YOUTH_PROMPT_SCENE_USE}\n\n"
+                  f"{YOUTH_PROMPT_SCENE_USE_HOME}")
+    # 1단계 장면 프롬프트는 v8 그대로다(#58은 2단계만 건드린다).
+    assert "그런 순간은 하나만 담으세요" in YOUTH_PROMPT_SCENE_GEN
+    assert "그 학생 하루의 중심 장면으로" not in YOUTH_PROMPT_SCENE_GEN
 
 
 def test_is_scene_variant_flags_scene_arms():
@@ -1147,3 +1154,39 @@ def test_scene_friction_plan_spreads_school_levels():
     # 작은 패널도 배정 비율을 지킨다 — 두 묶음에 한 번.
     small = sample_youth_personas(default_youth_dims(), 10, _random.Random(5))
     assert sorted(scene_friction_plan(small, 5)) == [0]
+
+
+# ===========================================================================
+# 가정 상위 보기 보정 — 2단계 손잡이 (이슈 #58, `SA` v11) — T-S28
+# ===========================================================================
+def test_home_top_block_is_scoped_to_home_degree_items():
+    """T-S28 — 가정 '정도' 문항 한정·빈도 문항 제외·학교·온라인 불이동.
+
+    v9·v10의 손잡이(1단계 장면 강도)는 Q2·Q4·Q5를 밀었다. 이 조는 1단계를
+    v8 그대로 두고 2단계 블록만 더하므로, 블록이 **무엇에 적용되는지**가
+    조의 성패를 좌우한다. 가정의 정도 문항만 가리키고, 가족의 말투·행동
+    빈도 문항과 학교·온라인 문항은 명시적으로 제외해야 한다(Q4 천장 방지).
+    """
+    home = YOUTH_PROMPT_SCENE_USE_HOME
+    # 가정에서 대하는 정도를 가리키는 지시가 있다.
+    assert "가정에서 가족이 그 학생을" in home
+    assert "가장 높은 쪽 보기" in home
+    # 가운데 보기로 확률을 몰지 말라는 문구가 있다(중앙 압착 완화).
+    assert "몰아 두지 마세요" in home
+    # 마찰이 함께 적힌 장면은 덜어 내라는 상쇄 규칙이 있다.
+    assert "마찰" in home and "덜어 내세요" in home
+    # 빈도 문항·학교·온라인 문항을 제외한다.
+    assert "빈도를 묻는 문항" in home
+    assert "학교나 온라인" in home
+    # 숫자·보기 라벨·판정 용어 0건 (T-S2와 같은 가드).
+    assert re.findall(r"\d", home) == []
+    assert [tok for tok in FORBIDDEN_TOKENS if tok in home] == []
+    # SA 2단계 프롬프트에 실제로 붙는다.
+    sa = _youth_prompt("SA")
+    assert home in sa
+    # `S`(동결 교차 조)와 `A`·`off`에는 붙지 않는다.
+    assert home not in _youth_prompt("S")
+    assert home not in YOUTH_PROMPT_BLOCKS["A"]
+    assert home not in _youth_prompt("off")
+    # 성인 프롬프트에는 어떤 경우에도 붙지 않는다.
+    assert home not in _adult_prompt("SA")
