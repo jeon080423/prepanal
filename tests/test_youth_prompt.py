@@ -30,6 +30,7 @@
   T-S22 1단계 — 마찰 배정 주기 10%(두 묶음에 한 번)
   T-S23 1단계 — 학교급 서술 재배분(초 따뜻함·중등은 고등보다 부드럽게)
   T-S24 1단계 — 중등 학교 축 누르기·고등 과냉 완화
+  T-S25 1단계 — 고등 부정 프레임 제거·상위 보기 상향·온라인 순서 보정
 
 A 블록 제거 교차 (이슈 #38, `S`):
   T-S12 S 블록 = 공통 접두 + S 전용 장면 근거(2단계) — A 본문·A 참조 문구 0건
@@ -1023,9 +1024,9 @@ def test_scene_prompt_presses_middle_school_axis_and_relieves_high_school():
     text_high = text.split("- 고등학교:", 1)[1].split("[출력 형식]", 1)[0]
 
     # 원칙 — 최상급을 빼고 "옅어지는 것은 다정함이지 배려가 아니다"를 못박는다.
+    # (#48에서 부정 서술 대신 긍정 서술로 바꿨다 — T-S25)
     assert "가장 서운한 쪽으로" not in text
     assert "옅어지는 것은 다정함이지" in text
-    assert "무시하거나 함부로 대하지 않고" in text
 
     # 중등 학교 축 — 초등과 겹치는 따뜻한 학교 묘사를 빼고 기준·규칙 중심으로.
     assert "그래도 손을 들면 들어주고 잘한 점을 짚어 주는 일이 있습니다" not in text_mid
@@ -1040,7 +1041,42 @@ def test_scene_prompt_presses_middle_school_axis_and_relieves_high_school():
     assert "하루를 물어보고 말을 꺼내면 들어주며" in text_mid
     assert "달래 주고 함께 방법을 찾아 주는 편입니다" in text_mid
 
-    # 고등 — 가족이 무시하지 않고 기본 배려가 남는다. 학교 축은 성적·진학 중심 유지.
-    assert "말을 끊거나 무시하지 않고" in text_high
-    assert "힘들어하면 알아봐 주고" in text_high
+    # 고등 — 가족의 배려가 남는다(긍정 서술, #48). 학교 축은 성적·진학 중심 유지.
+    assert "한 사람의 인격으로 대해 주고" in text_high
+    assert "먼저 알아봐 주고 챙겨 주며" in text_high
     assert "교사가 성적과 진학을 앞세워 지시하고" in text_high
+
+
+# ===========================================================================
+# 고등 부정 프레임 제거 + 상위 보기 상향 + 온라인 순서 보정 (이슈 #48, `SA` v7) — T-S25
+# ===========================================================================
+def test_scene_prompt_uses_positive_framing_and_raises_top_option():
+    """T-S25 — 고등은 긍정 서술만, 장면은 인정받는 경험을 담고, 초등 온라인을 올린다."""
+    text = YOUTH_PROMPT_SCENE_GEN
+    text_ele = text.split("- 초등학교:", 1)[1].split("- 중학교:", 1)[0]
+    text_mid = text.split("- 중학교:", 1)[1].split("- 고등학교:", 1)[0]
+    text_high = text.split("- 고등학교:", 1)[1].split("[출력 형식]", 1)[0]
+
+    # 부정 어휘 0건 — 고등 과냉 완화를 긍정 서술만으로 한다.
+    for negative in ("무시", "함부로", "말을 끊"):
+        assert negative not in text
+    # 대신 긍정 서술이 들어간다 — 원칙과 고등 가정.
+    assert "한 사람의 인격으로 대해 주고" in text
+    assert "경청하는 배려가 살아" in text
+    assert "먼저 알아봐 주고 챙겨 주며" in text_high
+
+    # 상위 보기 상향 — 가정·학교에서 인정받는 긍정 경험을 장면에 넣으라는 원칙.
+    assert "장면이 가정을 다룰 때는" in text
+    assert "장면이 학교를 다룰 때는" in text
+    assert "고개를 끄덕이며 받아 주거나" in text
+    assert "말을 들어주고 잘한 점을 알아봐 주는 순간" in text
+    # 학교급이 올라갈수록 옅어지는 기존 방향과 중등 가정 축은 유지된다.
+    assert "학교급이 올라갈수록 옅어집니다" in text
+    assert "중학생을 고등학생보다 차갑게 그리지 마세요" in text
+    assert "교사가 성적과 진학을 앞세워 지시하고" in text_high
+
+    # 온라인 순서 보정 — 초등만 예의·다정한 답을 더하고 중·고등은 그대로.
+    assert "서로 예의를 지키고 다정하게 답해 주는 편입니다" in text_ele
+    assert "예의" not in text_mid
+    assert "예의" not in text_high
+    assert "온라인에서는 공부 정보를 찾고" in text_high
