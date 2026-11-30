@@ -459,7 +459,7 @@ def _attach_youth_scenes(ctx: GenerationContext, personas: list[dict],
     - **조용한 폴백 없음**: 형식 위반은 ValueError → 3회 재시도, 3회 실패면
       예외로 실행을 멈춘다. 폴백으로 A와 같은 분포가 되면 조 라벨이 오염된다.
     """
-    prompt = build_scene_prompt(personas)
+    prompt = build_scene_prompt(personas, ctx.youth_prompt_variant)
     key = _cache_key(ctx.provider_id, ctx.model, prompt)
     was_cached = key in ctx.cache
     parsed = _call_with_retry(ctx, prompt, len(personas),
