@@ -81,6 +81,9 @@ class GenerationContext:
     scene_calls: int = 0
     # 생성된 장면 길이(자) 목록 — 메타 '평균 m자' 계측.
     scene_lengths: list[int] = field(default_factory=list)
+    # 이번 묶음의 순서(0부터) — services가 배치 루프에서 채운다. 장면 1단계의
+    # 묶음 마찰 배정(이슈 #42)에만 쓰고 rng·분포 프롬프트는 건드리지 않는다.
+    batch_index: int = 0
     # Nemotron 측면 선택 (Phase 2): 프롬프트 조건으로 쓸 페르소나 측면.
     # None이면 기본값(요약+직업). 예: 식생활 조사면 family/culinary 추가.
     nemotron_facets: tuple[str, ...] | None = None
@@ -456,10 +459,14 @@ def _attach_youth_scenes(ctx: GenerationContext, personas: list[dict],
       `md5(provider|model|prompt)`이고 장면 프롬프트는 personas만의 결정적
       함수라 재개 시 같은 키가 나온다.
     - **rng 미소비**: 재개 재생성의 난수 순서가 그대로 유지된다.
+    - **묶음 마찰 배정**: 프롬프트에 묶음 순서(`ctx.batch_index`)를 넘겨
+      정해진 한 학생에게만 가벼운 마찰을 배정한다(이슈 #42). 묶음 순서는
+      재개 시에도 같은 값이라 장면 캐시 키가 일치한다.
     - **조용한 폴백 없음**: 형식 위반은 ValueError → 3회 재시도, 3회 실패면
       예외로 실행을 멈춘다. 폴백으로 A와 같은 분포가 되면 조 라벨이 오염된다.
     """
-    prompt = build_scene_prompt(personas, ctx.youth_prompt_variant)
+    prompt = build_scene_prompt(personas, ctx.youth_prompt_variant,
+                                getattr(ctx, "batch_index", 0))
     key = _cache_key(ctx.provider_id, ctx.model, prompt)
     was_cached = key in ctx.cache
     parsed = _call_with_retry(ctx, prompt, len(personas),
