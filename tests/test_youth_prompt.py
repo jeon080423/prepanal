@@ -27,6 +27,8 @@
   T-S19 1단계 — 학교급별 대접 방향(초 > 중 > 고) 교정 문구
   T-S20 1단계 — 묶음 마찰 배정 결정성·자리 회전·첫 번째 제외
   T-S21 1단계 — 배정 블록은 `SA`에만 붙고 `S`는 바이트 동일
+  T-S22 1단계 — 마찰 배정 주기 10%(두 묶음에 한 번)
+  T-S23 1단계 — 학교급 서술 재배분(초 따뜻함·중등은 고등보다 부드럽게)
 
 A 블록 제거 교차 (이슈 #38, `S`):
   T-S12 S 블록 = 공통 접두 + S 전용 장면 근거(2단계) — A 본문·A 참조 문구 0건
@@ -893,18 +895,22 @@ def test_friction_slot_is_deterministic_and_rotates():
     assert YOUTH_SCENE_FRICTION_PERIOD >= 1
     size = 5
     slots = [scene_friction_slot(i, size) for i in range(12)]
-    # 모든 값이 2..size 안에 있다 (첫 번째 학생 제외).
-    assert all(s is not None and 2 <= s <= size for s in slots)
+    assigned = [s for s in slots if s is not None]
+    # 배정된 자리는 모두 2..size 안에 있다 (첫 번째 학생 제외).
+    assert assigned
+    assert all(2 <= s <= size for s in assigned)
     # 자리가 회전한다 — 같은 자리에 몰리지 않는다.
-    assert len(set(slots)) == size - 1
+    assert len(set(assigned)) == size - 1
     # 결정적이다 — 같은 묶음 번호는 늘 같은 자리.
     assert [scene_friction_slot(i, size) for i in range(12)] == slots
     # 크기가 둘 미만이면 배정하지 않는다.
     assert scene_friction_slot(0, 1) is None
     assert scene_friction_slot(0, 0) is None
-    # (배정 주기 2로 두면 두 묶음에 한 번만 배정된다 — 다음 판 상수 실험용.)
+    # 주기 2(10%)로 두면 두 묶음에 한 번만 배정된다 — 다음 판 상수 실험값.
     if YOUTH_SCENE_FRICTION_PERIOD == 2:
+        assert len(assigned) == 6
         assert slots[1] is None
+        assert "마찰을 넣지 마세요" in scene_friction_block(1, size)
 
 
 def test_friction_block_names_one_student_and_leaves_others_calm():
@@ -946,11 +952,60 @@ def test_friction_block_is_sa_only_and_s_prompt_is_byte_identical():
 
 def test_generation_path_passes_batch_index_to_scene_prompt():
     """T-S21b — 실행 경로가 묶음 순서를 넘겨 배정이 묶음마다 바뀐다."""
-    _svc, df, llm = _run_youth_llm("SA", n=10)
-    assert len(llm.scene_prompts) == 2
-    first, second = llm.scene_prompts
-    assert "[묶음 내 마찰 배정]" in first and "[묶음 내 마찰 배정]" in second
-    assert first != second
+    _svc, df, llm = _run_youth_llm("SA", n=15)
+    assert len(llm.scene_prompts) == 3
+    first, second, third = llm.scene_prompts
+    assert all("[묶음 내 마찰 배정]" in p for p in (first, second, third))
+    assert len({first, second, third}) == 3
     assert "두 번째 학생 한 명에게만" in first       # 묶음 0 → 두 번째
-    assert "세 번째 학생 한 명에게만" in second      # 묶음 1 → 세 번째
+    assert "마찰을 넣지 마세요" in second            # 묶음 1 → 배정 없음
+    assert "세 번째 학생 한 명에게만" in third       # 묶음 2 → 세 번째
     assert "장면" in df.columns
+
+
+# ===========================================================================
+# 마찰 주기 10% + 학교급 서술 재배분 (이슈 #44, `SA` v5) — T-S22 ~ T-S23
+# ===========================================================================
+def test_friction_period_assigns_one_student_per_two_batches():
+    """T-S22 — 배정 주기는 두 묶음에 한 번(크기 다섯이면 10%)이다."""
+    assert YOUTH_SCENE_FRICTION_PERIOD == 2
+    size = 5
+    slots = [scene_friction_slot(i, size) for i in range(12)]
+    assigned = [s for i, s in enumerate(slots) if s is not None]
+    # 60명·배치 다섯이면 12묶음 중 6명(10%)만 마찰을 갖는다.
+    assert len(assigned) == 6
+    assert all(slots[i] is None for i in (1, 3, 5, 7, 9, 11))
+    # 배정 없는 묶음의 블록은 전원 평온을 지시한다 (한 명도 지목하지 않는다).
+    calm = scene_friction_block(3, size)
+    assert "마찰을 넣지 마세요" in calm
+    assert "번째 학생 한 명에게만" not in calm
+    # 배정이 있는 묶음은 한 명만 지목한다.
+    for i in (0, 2, 4, 6, 8, 10):
+        block = scene_friction_block(i, size)
+        assert "번째 학생 한 명에게만" in block
+
+
+def test_scene_prompt_rebalances_warmth_across_school_levels():
+    """T-S23 — 학교급 서술 재배분: 초 따뜻함 상향, 중등은 고등보다 부드럽게."""
+    text = YOUTH_PROMPT_SCENE_GEN
+    # 원칙은 세 학교급을 풀어 쓰고, 중등을 고등보다 차갑게 두지 말라고 못박는다.
+    assert "중학생은 들어주는 때도 있으나" in text
+    assert "고등학생은 대화가 가장 짧고" in text
+    assert "중학생을 고등학생보다 차갑게 그리지 마세요" in text
+    assert "가족이 그 학생을 아끼고 챙긴다는 바탕" in text
+    # 초등 가정: 묻고 듣고 칭찬하고 달래 준다.
+    text_ele = text.split("- 초등학교:", 1)[1].split("- 중학교:", 1)[0]
+    for token in ("끝까지 듣고", "칭찬", "함께 정하는 일이 많고", "달래 주고",
+                  "기억했다가"):
+        assert token in text_ele
+    # 중등 가정: 잔소리는 남되 들어주고 달래 주는 쪽이 남아 있다.
+    text_mid = text.split("- 중학교:", 1)[1].split("- 고등학교:", 1)[0]
+    assert "잔소리를 하는 일이 늘" in text_mid
+    assert "들어주며" in text_mid
+    assert "달래 주고" in text_mid
+    # 고등 가정: 가장 짧은 대화·기대·간섭.
+    text_high = text.split("- 고등학교:", 1)[1].split("[출력 형식]", 1)[0]
+    assert "세 학교급 가운데 가장 짧고" in text_high
+    assert "기대와 간섭" in text_high
+    # 중등 서술은 "대화가 줄고 하던 이야기로 돌아간다"는 #42의 차가운 문구를 쓰지 않는다.
+    assert "하던 이야기로 돌아가는 일이 생깁니다" not in text_mid
