@@ -20,6 +20,7 @@
   T-S8 CSV 열 — SA만 `장면` 열 추가, A·off·성인 열 집합 불변
   T-S9 1단계 프롬프트에 학교급·학년이 응답자별로 들어간다
   T-S10 리포트 도구의 SA 인식·`--baseline`·병목선은 test_youth_ab_report.py
+  T-S11 1단계 원칙 — 큰 사건 창작 금지 유지 + 일상적 마찰 허용 명시
 
 `ADULT_GOLDEN_SHA256`(test_youth_mode_isolation)는 fake LLM이 프롬프트를
 무시하므로 프롬프트 변경을 잡지 못한다. 그래서 프롬프트 불변은 여기
@@ -454,6 +455,22 @@ def test_scene_prompt_texts_have_no_digits_or_leak_tokens():
         assert re.findall(r"\d", text) == []
         hits = [tok for tok in FORBIDDEN_TOKENS if tok in text]
         assert hits == []
+
+
+# T-S11 — 1단계 원칙: 극단 사건 창작 금지는 유지, 일상적 마찰 허용은 명시
+def test_scene_prompt_allows_everyday_friction_keeps_extreme_event_ban():
+    text = YOUTH_PROMPT_SCENE_GEN
+    # 큰 사건 창작 금지 문구는 그대로 남아 있다.
+    assert "지어내지 마세요" in text
+    for extreme in ("질병", "이혼", "전학"):
+        assert extreme in text
+    # 일상적 마찰은 있을 수 있다는 문구가 명시된다(존재만이 아니라 장면에서
+    # 빼지 말라는 지시까지 있어야 한다 — 원칙이 다시 평탄화되지 않게).
+    for token in ("잔소리", "언성", "무시", "다투"):
+        assert token in text
+    assert "빼지 마세요" in text
+    # 마찰의 정도·빈도는 프로필에 맞게 달라야 한다(전원 동일 장면 방지).
+    assert "빈도" in text
 
 
 def test_scene_use_block_is_added_on_top_of_a():
