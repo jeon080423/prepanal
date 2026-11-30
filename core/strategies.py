@@ -38,7 +38,8 @@ from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
 from .reserve_cap import (NO_CAP, apply_reserve_cap, cap_for_level,
                           composite_cap_for_level, composite_labels)
 from .youth_persona import youth_persona_to_text
-from .youth_prompt import youth_prompt_block
+from .youth_prompt import (build_scene_prompt, validate_scenes,
+                           youth_prompt_block)
 
 
 class UnknownStrategyError(ValueError):
@@ -66,10 +67,20 @@ class GenerationContext:
     # 군소정당 상한, 조건부(앵커) 전략이 꺼진다 — 기본값이 "adult"라
     # 기존 호출부·테스트는 수정 없이 성인 경로 그대로다.
     respondent_mode: str = "adult"
-    # 청소년 프롬프트 변형 (#32): "off"(기본)·"A"·"B"·"C".
+    # 청소년 프롬프트 변형 (#32): "off"(기본)·"A"·"B"·"C"·"SA".
     # 청소년 모드 + 비-off일 때만 `build_dist_prompt`가 블록을 덧붙인다.
     # 성인 경로는 이 값과 무관하게 문자열이 바이트 동일하다(기본값 off).
     youth_prompt_variant: str = "off"
+    # 청소년 장면 생성 2단계 (#34): `SA` 변형에서만 True.
+    # True이면 분포추출 전에 배치 1콜로 장면을 만들고 프로필에 붙인다.
+    youth_scene_mode: bool = False
+    # 마지막 배치의 {프로필 텍스트: 장면} — services가 '장면' 열을 채울 때
+    # 응답자(행)와 장면을 잇는 데 쓴다(응답자 순서 의존 없이 매칭).
+    batch_scene_map: dict[str, str] = field(default_factory=dict)
+    # 장면 LLM 실제 호출 횟수(캐시 적중은 0) — 5단계 메타 1줄.
+    scene_calls: int = 0
+    # 생성된 장면 길이(자) 목록 — 메타 '평균 m자' 계측.
+    scene_lengths: list[int] = field(default_factory=list)
     # Nemotron 측면 선택 (Phase 2): 프롬프트 조건으로 쓸 페르소나 측면.
     # None이면 기본값(요약+직업). 예: 식생활 조사면 family/culinary 추가.
     nemotron_facets: tuple[str, ...] | None = None
@@ -426,6 +437,44 @@ class GenerationStrategy(ABC):
         return build_persona_texts(personas, rng)
 
 
+def _make_scene_check(expected: int):
+    """장면 응답 검증 클로저 — `_call_with_retry`가 형식 위반 시 재시도한다."""
+    def check(parsed: list) -> None:
+        validate_scenes(parsed, expected)
+    return check
+
+
+def _attach_youth_scenes(ctx: GenerationContext, personas: list[dict],
+                         ptexts: list[str]) -> list[str]:
+    """1단계 장면 생성 → 프로필 텍스트에 장면을 붙인다 (이슈 #34).
+
+    - **배치 1콜**: personas(최대 5명)의 장면을 한 번에 만든다(개인별 호출은
+      콜만 5배가 되고 정보 이득이 없다).
+    - **cached_generate 경유**: 장면 호출도 `ctx.cache`에 쌓이고 배치 종료 시
+      `_absorb_cache()`가 체크포인트 replay_cache에 실어, 세션이 끊겨
+      재개해도 완료 배치는 장면 콜까지 캐시 적중(재호출 0)이다. 캐시 키는
+      `md5(provider|model|prompt)`이고 장면 프롬프트는 personas만의 결정적
+      함수라 재개 시 같은 키가 나온다.
+    - **rng 미소비**: 재개 재생성의 난수 순서가 그대로 유지된다.
+    - **조용한 폴백 없음**: 형식 위반은 ValueError → 3회 재시도, 3회 실패면
+      예외로 실행을 멈춘다. 폴백으로 A와 같은 분포가 되면 조 라벨이 오염된다.
+    """
+    prompt = build_scene_prompt(personas)
+    key = _cache_key(ctx.provider_id, ctx.model, prompt)
+    was_cached = key in ctx.cache
+    parsed = _call_with_retry(ctx, prompt, len(personas),
+                              check=_make_scene_check(len(personas)))
+    scenes = validate_scenes(parsed, len(personas))
+    if not was_cached:
+        # 실제 LLM 호출 횟수 — 재시도까지 포함(캐시 적중은 0).
+        attempts = getattr(ctx, "last_call_attempts", 1)
+        ctx.scene_calls += int(attempts or 1)
+    ctx.scene_lengths.extend(len(s) for s in scenes)
+    ctx.batch_scene_map = {
+        youth_persona_to_text(p): s for p, s in zip(personas, scenes)}
+    return [f"{text}\n[하루 장면] {scene}" for text, scene in zip(ptexts, scenes)]
+
+
 def _has_learned_dist(q: dict, ctx: GenerationContext) -> bool:
     info = ctx.learned.get(q["id"])
     return bool(info and info.get("dist"))
@@ -469,6 +518,11 @@ class DistributionElicitationStrategy(GenerationStrategy):
 
     def generate(self, ctx, questions, personas, rng) -> list[dict]:
         ptexts = self.persona_texts(ctx, personas, rng)
+        # 2단계 장면 생성(#34): `SA` 변형에서만 1단계 콜을 먼저 만들고
+        # 프로필 뒤에 붙인다. 성인·다른 변형은 youth_scene_mode=False라
+        # 프롬프트가 바이트 동일하다.
+        if getattr(ctx, "youth_scene_mode", False):
+            ptexts = _attach_youth_scenes(ctx, personas, ptexts)
         # LLM 호출 + JSON 파싱, 최대 3회 재시도 (파싱 실패도 재시도 대상)
         # 미매칭 질량 초과 시에도 check이 ValueError를 던져 재시도한다.
         parsed = _call_with_retry(

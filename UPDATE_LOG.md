@@ -2,6 +2,18 @@
 
 이 파일은 PrePanel(가상응답자 스튜디오)의 모든 업데이트를 날짜순으로 남기는 기록이다. 코드 변경·문서 작성·결정 사항을 빠짐없이 적는다. 최신 항목이 위에 온다.
 
+## 2026-11-30
+
+- **청소년 모드 장면 생성 2단계 — 배치 1콜 장면 생성 + 장면 근거 분포추출 (2026-11-30, 이슈 #34, 브랜치 `pickle/34`)**
+  - 배경: A안(`?ypv=A`) 300명 검증에서 안전선·효과선은 통과했지만 판정선 3개 중 일부만 통과했고, 남은 오차가 특정 문항의 부정 꼬리와 학교급 축 반응 평준화에 몰려 있었다. 3.8-flash 60명에서도 개선이 없었으므로(=`모델 교체로는 안 됨`) 원인은 프롬프트 구조로 보고, 분포를 뽑기 전에 **그 학생의 하루 장면을 먼저 생성**해 프로필에 붙이는 2단계를 `SA` 변형으로 추가했다. 진단·실측 수치는 저장소 밖 설계 문서(`youth-2stage-scene-design.md`)에만 둔다.
+  - `core/youth_prompt.py`: `YOUTH_PROMPT_SCENE_GEN`(1단계 작성 원칙 — 학교급·학년을 생활 조건으로 반영, 가정/학교/온라인 3장면, 큰 사건 창작 금지, 프로필 밖 정보 창작 금지, "설문에서 무엇을 답할지 쓰지 말 것", 2~3문장)·`YOUTH_PROMPT_SCENE_USE`(A 뒤에 붙는 화해 문구 1블록 — 장면은 이 학생 개인의 경험이므로 근거로 써도 되고, A의 '전제 금지'는 집단 평균을 상상하지 말라는 뜻)·`YOUTH_SCENE_VARIANTS`(=`{"SA"}`)·`YOUTH_PROMPT_BLOCKS["SA"]`(=`SHARED + A + SCENE_USE`, **A 블록은 한 글자도 고치지 않음**)·`build_scene_prompt(personas)`(프로필을 `학교급: … / 학년: …`처럼 축 이름과 함께 적어 학교급 축을 장면의 필수 조건으로 통과시킴)·`validate_scenes(parsed, n)`(개수·형식·빈 값·240자 상한·금지어 — 실측/정답/목표/비율/확률/보기 라벨)·`is_scene_variant()`. 문구는 숫자 0건·보기 라벨 0건(A/B/C와 같은 누설 가드).
+  - `core/strategies.py`: `GenerationContext`에 `youth_scene_mode`·`batch_scene_map`·`scene_calls`·`scene_lengths`(메타 평균 길이 계측). 신규 `_attach_youth_scenes(ctx, personas, ptexts)` — **배치 1콜**(5명), `cached_generate` 경유라 장면 호출도 `ctx.cache`에 쌓이고 체크포인트 `replay_cache`에 실려 재개 시 완료 배치는 장면 콜까지 재호출 0, **rng 미소비**(재개 난수 순서 불변), 형식 위반은 `_call_with_retry`로 3회 재시도 후 **예외(조용한 폴백 없음)**. 분포추출 `generate()`의 `ptexts` 직후 1블록 분기 — 조건부·정치블록·주관식·성인 경로는 미접촉.
+  - `core/services.py`: `is_scene_variant()`로 `youth_scene_mode`를 파생해 ctx에 전달. 청소년 행에 `장면` 열을 **2단계 실행에서만** 추가(순서: 프로필 → 장면 → 문항). 5단계 메타 2줄(`2단계 장면: 사용`·`장면 호출 n회 · 평균 m자` — 재개 시 캐시 적중이면 0회로 보이는 것이 정상). `build_checkpoint_fingerprint`·`_CHECKPOINT_VERSION`·`app.py`는 **변경 없음** — 등록된 변형 `SA`가 이미 `youth_prompt_variant` 지문 키로 들어가 A 체크포인트 재개를 자동 차단한다.
+  - `config.py`: `YOUTH_PROMPT_VARIANTS`에 `"SA": "A + 장면 2단계"`(캡션·메타가 같은 이름을 쓴다). `app.py`의 `resolve_youth_prompt_variant`는 등록 목록에서 허용 값을 읽으므로 `?ypv=SA`가 추가 코드 없이 동작한다.
+  - `benchmarks/youth_ab_report.py`: `ARMS_ORDER`·`INTERVENTION_ORDER`에 `SA` 추가, `SCENE_ARMS` 신설. 기준선을 인자로 바꿀 수 있게 `--baseline`(기본 `off`, `off`가 없으면 `ARMS_ORDER`상 첫 조)과 `resolve_baseline()` 추가 — `off`는 더 이상 `--arms` 필수가 아니다(장면 A/B는 A 기준). 장면 조에만 **병목선 (d)(e)**(부정 2보기 합 평균이 기준선 대비 5%p 이상 감소 / Q1·Q2 MAE가 3%p 이상 감소)과 **60명 미리보기**(평균 MAE ≤5.0 · 평균 TVD ≤13.5 · 1순위 ≥4/5)를 걸고, 병목선만 탈락한 선택은 채택이 아니라 "1단계 문구 1회 수정 후 같은 조 1회 재실행"으로 명시한다. md에 `2-1. 장면 2단계 고유선` 절, xlsx 조 요약에 `병목선`·`60명 미리보기`·`기준선` 칸.
+  - 테스트: `tests/test_youth_prompt.py`에 T-S1~T-S9 추가(성인·청소년 off 프롬프트 불변·성인 SHA 고정, SA 블록/1단계/2단계 숫자·금지어 0건 + SA=A+SCENE_USE, `is_scene_variant`, **배치당 장면 1콜+분포 1콜**, off/A/B/C는 장면 콜 0, 형식 오류 3회 재시도 후 예외·폴백 없음·JSON 오류 재시도, 장면 검증 8종, A↔SA 체크포인트 차단·SA 자기 재개, **세션 캐시를 비운 재개에서 완료 배치 장면+분포 재호출 0**, `장면` 열은 SA만·프로필 바로 뒤·A/off/성인 열 집합 불변, 1단계 프롬프트의 학교급·학년 응답자별 존재). `tests/test_youth_ab_report.py`는 조 순서·`off` 필수 계약을 새 기준선 규칙으로 갱신하고 SA 인식·`--baseline`·병목선 (d)(e)·미리보기·기준선 누락 예외 테스트를 추가. 전체 스위트 **925 passed + 1 failed** — 실패는 기존 `test_extract_distribution_close_to_original`(`data/extract_metrics.json` 미포함, 베이스 `origin/main` `2b8bfad`에서도 동일). `py_compile` 통과.
+  - 미검증: 60명 A/B(36콜)와 300명 게이트는 **PR 머지·라이브 배포 후** 실행해야 한다(이번 범위는 이슈·구현·테스트·PR까지). 실제 모델의 장면 문구 품질·호출 수·소요는 라이브 실행에서 확인해야 한다.
+
 ## 2026-11-29
 
 - **청소년 모드 중앙값 압착 완화 — A/B/C 프롬프트 변형 + A/B 리포트 도구 (2026-11-29, 이슈 #32, 브랜치 `pickle/32`)**

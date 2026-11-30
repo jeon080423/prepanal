@@ -41,9 +41,9 @@ from .political_block import (detect_political_roles, has_political_cells,
 from .question_types import get_question_type
 from .reserve_cap import summarize_cap_log
 from .strategies import (GenerationContext, get_strategy, select_strategy)
-from .youth_persona import (sample_youth_personas,
+from .youth_persona import (sample_youth_personas, youth_persona_to_text,
                             youth_profile_columns)
-from .youth_prompt import normalize_youth_prompt_variant
+from .youth_prompt import is_scene_variant, normalize_youth_prompt_variant
 
 # ----------------------------------------------------------------------------
 # 설문 문항 관리
@@ -1010,6 +1010,11 @@ class GenerationService:
             raise ValueError(
                 "youth_prompt_variant는 청소년 모드(persona_source='youth')"
                 f"에서만 쓸 수 있습니다 (받은 값: {youth_prompt_variant!r}).")
+        # --- 청소년 장면 생성 2단계 (#34) ---
+        # `SA` 변형에서만 참 — 1단계 장면 호출·'장면' 열·2단계 메타가 켜진다.
+        # 조 이름(SA)이 이미 지문(`youth_prompt_variant`)에 들어가므로
+        # build_checkpoint_fingerprint는 건드리지 않는다(A 체크포인트 재개 차단).
+        youth_scene_mode = bool(is_youth and is_scene_variant(youth_prompt_variant))
         # --- 배치 체크포인트: 지문 계산·검증 (워커 D) ---
         total_batches = (n + batch_size - 1) // batch_size if n > 0 else 0
         fingerprint = build_checkpoint_fingerprint(
@@ -1054,6 +1059,7 @@ class GenerationService:
             persona_source=persona_source,
             respondent_mode=respondent_mode,
             youth_prompt_variant=youth_prompt_variant,
+            youth_scene_mode=youth_scene_mode,
             nemotron_facets=(tuple(nemotron_facets)
                              if nemotron_facets is not None else None),
         )
@@ -1300,6 +1306,12 @@ class GenerationService:
                         # 정치 관심도·성향 컬럼은 만들지 않는다 (요건 ③).
                         row = {f"프로필_{dim}": persona.get(dim, "")
                                for dim in YOUTH_PROFILE_DIM_ORDER}
+                        if youth_scene_mode:
+                            # 2단계(#34): 이 배치의 장면을 프로필 텍스트로 매칭해
+                            # 싣는다. 장면 생성 실패는 여기까지 오지 않는다
+                            # (예외로 중단 — 조용한 폴백 없음).
+                            row["장면"] = ctx.batch_scene_map.get(
+                                youth_persona_to_text(persona), "")
                     else:
                         row = {f"프로필_{dim}": val
                                for dim, val in persona.items()}
@@ -1344,6 +1356,10 @@ class GenerationService:
                 # 있어도 col_order에서 잘려 나간다).
                 profile_cols.append(f"프로필_{POLITICAL_INTEREST_DIM}")
         col_order = profile_cols + [q["id"] for q in questions]
+        if youth_scene_mode and "장면" not in col_order:
+            # 2단계 실행에서만 '장면' 열을 프로필 바로 뒤에 둔다
+            # (A·off·성인 열 집합 불변 — T-S8).
+            col_order = profile_cols + ["장면"] + [q["id"] for q in questions]
         df = pd.DataFrame(rows)
         df = df[[c for c in col_order if c in df.columns]]
 
@@ -1397,6 +1413,16 @@ class GenerationService:
             self.last_gen_meta["청소년 프롬프트 변형"] = (
                 f"{youth_prompt_variant} · {_variant_label}"
                 if _variant_label else youth_prompt_variant)
+        # #34: 장면 생성 2단계 실행 표시 — 조 라벨과 함께 장면 호출 규모를
+        # 남긴다(재개 시에는 캐시 적중이라 호출 0회로 보인다 — 정상).
+        if youth_scene_mode:
+            _scene_lengths = list(getattr(ctx, "scene_lengths", None) or [])
+            _avg_len = (sum(_scene_lengths) / len(_scene_lengths)
+                        if _scene_lengths else 0.0)
+            self.last_gen_meta["2단계 장면"] = "사용"
+            self.last_gen_meta["장면 호출"] = (
+                f"{int(getattr(ctx, 'scene_calls', 0) or 0)}회 · "
+                f"평균 {_avg_len:.1f}자")
         # 4차 ①-A: 군소 상한 계측을 생성 기록에도 한 줄로 남긴다
         # (app.py metric은 문대리 3줄 — format_party_balance를 metric으로 표시).
         if _party_balancers:
