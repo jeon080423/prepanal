@@ -23,9 +23,10 @@ import pytest
 
 from config import STRATEGY_ORDER
 from core import political_block as pb
-from core.diagnostics import format_political_block
+from core.diagnostics import (format_political_block,
+                              margin_detail_tables)
 from core.political_block import (BLOCK_MINOR, BLOCK_NONE, BLOCK_MIN_RESPONDENTS,
-                                  CELL_LABELS, build_block_prompt,
+                                  CELL_LABELS, build_block_prompt, build_margin_prompt,
                                   detect_political_roles, has_political_cells,
                                   parse_block_table, party_blocks, persona_cell,
                                   reconcile_party_margin, roles_are_usable,
@@ -803,3 +804,212 @@ class TestServiceMarginWiring:
         summary = (svc.last_estimation or {})["정치 블록 표"]
         assert summary["사용"] is False
         assert df["Q2"].notna().all()
+
+
+# ---------------------------------------------------------------------------
+# 10) 마진 별도 추출 — 표와 분리한 2회 중앙값 + 5단계 계측 (이슈 #66)
+# ---------------------------------------------------------------------------
+# 표의 "전체" 행은 국힘이 앞서고(눌린 파생값), 별도 추출은 민주가 앞서는
+# 구성 — 목표 마진이 표 행이 아니라 별도 추출을 따르는지 확인한다.
+NUDGED_MARGIN = {
+    "더불어민주당": 0.40, "국민의힘": 0.30, "조국혁신당": 0.04,
+    "진보당": 0.01, "개혁신당": 0.02, "이외 정당/단체": 0.01, NONE_OPT: 0.22,
+}
+NUDGED_MARGIN_2 = {
+    "더불어민주당": 0.36, "국민의힘": 0.31, "조국혁신당": 0.05,
+    "진보당": 0.01, "개혁신당": 0.02, "이외 정당/단체": 0.01, NONE_OPT: 0.24,
+}
+SQUEEZED_TABLE_MARGIN = {
+    "더불어민주당": 0.35, "국민의힘": 0.37, "조국혁신당": 0.05,
+    "진보당": 0.01, "개혁신당": 0.02, "이외 정당/단체": 0.02, NONE_OPT: 0.18,
+}
+
+
+class _MarginStub(_Stub):
+    """표 호출과 마진 호출을 구분해 응답하는 스텁."""
+
+    def __init__(self, table=None, margin_rows=None, margin_raw=None):
+        super().__init__(table=table)
+        self.margin_rows = margin_rows
+        self.margin_raw = margin_raw
+        self.margin_calls = 0
+
+    def __call__(self, provider_id, prompt, model):
+        if pb.MARGIN_PROMPT_MARKER in prompt:
+            self.margin_calls += 1
+            if self.margin_raw is not None:
+                return self.margin_raw
+            rows = self.margin_rows or [NUDGED_MARGIN]
+            row = rows[min(self.margin_calls - 1, len(rows) - 1)]
+            return json.dumps({"전체": {"party": dict(row)}}, ensure_ascii=False)
+        return super().__call__(provider_id, prompt, model)
+
+
+class TestMarginPromptAndParse:
+    def test_prompt_asks_overall_respondents_only(self):
+        prompt = build_margin_prompt(detect_political_roles(POLITICAL_QS),
+                                     POLITICAL_QS)
+        assert pb.MARGIN_PROMPT_MARKER in prompt
+        assert "전체 응답자" in prompt
+        assert "공개 정당 지지도 조사" in prompt      # 공표 조사 근거 지시
+        assert PARTY_Q["text"] in prompt
+        for opt in PARTY_OPTIONS:
+            assert opt in prompt
+        assert "셀(관심도·성향) 키는 넣지 마세요" in prompt
+        assert "결합 분포 표" not in prompt            # 표 프롬프트와 분리
+        assert "높음×진보" not in prompt               # 셀을 나누지 않는다
+
+    def test_prompt_has_no_benchmark_numbers(self):
+        prompt = build_margin_prompt(detect_political_roles(POLITICAL_QS),
+                                     POLITICAL_QS)
+        for token in ("37", "30%", "26%", "갤럽", "갤럽 684"):
+            assert token not in prompt
+
+    def test_second_variant_differs_for_independent_sample(self):
+        roles = detect_political_roles(POLITICAL_QS)
+        first = build_margin_prompt(roles, POLITICAL_QS, variant=0)
+        second = build_margin_prompt(roles, POLITICAL_QS, variant=1)
+        assert first != second
+        assert "2회차" in second
+
+    def test_prompt_without_party_question_raises(self):
+        with pytest.raises(ValueError, match="정당"):
+            build_margin_prompt({}, [RECHETECH_Q])
+
+    def test_parse_wrapped_percent_and_bare(self):
+        wrapped = _raw({"전체": {"party": dict(NUDGED_MARGIN)}})
+        row = pb.parse_margin_row(wrapped, POLITICAL_QS)
+        assert row["더불어민주당"] == pytest.approx(0.40)
+        assert sum(row.values()) == pytest.approx(1.0)
+        pct = _raw({"전체": {"party": {k: v * 100 for k, v in NUDGED_MARGIN.items()}}})
+        assert pb.parse_margin_row(pct, POLITICAL_QS)["국민의힘"] == \
+            pytest.approx(0.30)
+        bare = _raw(dict(NUDGED_MARGIN))
+        assert pb.parse_margin_row(bare, POLITICAL_QS)["더불어민주당"] == \
+            pytest.approx(0.40)
+
+    def test_parse_rejects_broken_row(self):
+        with pytest.raises(ValueError):
+            pb.parse_margin_row(_raw({"전체": {"party": {"더불어민주당": 0.5}}}),
+                                POLITICAL_QS)
+        with pytest.raises(ValueError):
+            pb.parse_margin_row("분포를 만들 수 없습니다", POLITICAL_QS)
+
+
+class TestCombineMarginRows:
+    def test_two_samples_use_mean(self):
+        target, info = pb.combine_margin_rows([NUDGED_MARGIN, NUDGED_MARGIN_2])
+        assert info["표본 수"] == 2
+        assert target["더불어민주당"] == pytest.approx((0.40 + 0.36) / 2)
+        assert target["국민의힘"] == pytest.approx((0.30 + 0.31) / 2)
+        assert sum(target.values()) == pytest.approx(1.0)
+
+    def test_three_samples_take_median(self):
+        target, info = pb.combine_margin_rows(
+            [{"가": 0.10, "나": 0.90}, {"가": 0.30, "나": 0.70},
+             {"가": 0.80, "나": 0.20}])
+        assert target["가"] == pytest.approx(0.30)     # 평균(0.4)이 아니라 중앙값
+        assert info["산포"]["가"] == pytest.approx(0.70)
+
+    def test_empty_rows(self):
+        target, info = pb.combine_margin_rows([])
+        assert target == {} and info["사용"] == "없음"
+
+
+class TestReconcileWithTarget:
+    def _table(self) -> dict:
+        return parse_block_table(_raw(_skewed_obj(SQUEEZED_TABLE_MARGIN)),
+                                 CELL_LABELS, POLITICAL_QS)
+
+    def test_target_overrides_table_row(self):
+        table = self._table()
+        new, info = reconcile_party_margin(table, CELL_WEIGHTS,
+                                           target=NUDGED_MARGIN)
+        after = _weighted(new, CELL_WEIGHTS)
+        assert info["목표 출처"] == "별도 추출"
+        assert after["더불어민주당"] > after["국민의힘"]
+        assert after["더불어민주당"] == pytest.approx(0.40, abs=2e-3)
+        # 표 행은 교차 확인용으로 남는다.
+        assert info["표 행"]["국민의힘"] == pytest.approx(0.37, abs=1e-3)
+        assert info["표 행 최대편차"] > 0
+
+    def test_zero_target_falls_back_to_table_row(self):
+        table = self._table()
+        zero = {o: 0.0 for o in PARTY_OPTIONS}
+        _new, info = reconcile_party_margin(table, CELL_WEIGHTS, target=zero)
+        assert info["목표 출처"] == "표 행"
+        assert "표 행" not in info
+
+    def test_table_row_is_still_required(self):
+        table = self._table()
+        table.pop("overall_party")
+        out, info = reconcile_party_margin(table, CELL_WEIGHTS,
+                                           target=NUDGED_MARGIN)
+        assert out is table and info["적용"] is False
+
+
+class TestMarginServiceWiring:
+    def test_two_margin_calls_and_target_from_median(self):
+        stub = _MarginStub(table=_skewed_obj(SQUEEZED_TABLE_MARGIN),
+                           margin_rows=[NUDGED_MARGIN, NUDGED_MARGIN_2])
+        svc, df = _run_service(POLITICAL_QS, stub)
+        assert stub.block_calls == 1
+        assert stub.margin_calls == 2                 # 실행당 2회(표와 별개)
+        summary = (svc.last_estimation or {})["정치 블록 표"]
+        assert summary["마진 추정"]["표본 수"] == 2
+        assert summary["마진 추정"]["적용"] is True
+        assert summary["마진 보정"]["목표 출처"] == "별도 추출"
+        # 표 행은 국힘이 앞서는데도 최종 방향은 별도 추출(민주)을 따른다.
+        assert summary["마진 추정"]["중앙값"]["더불어민주당"] > \
+            summary["마진 추정"]["중앙값"]["국민의힘"]
+        counts = df["Q2"].value_counts()
+        assert counts.get("더불어민주당", 0) > counts.get("국민의힘", 0)
+        assert "목표: 별도 추출 2회 중앙값" in svc.last_gen_meta["정치 블록 표"]
+
+    def test_margin_failure_falls_back_to_table_row(self):
+        stub = _MarginStub(table=_skewed_obj(SQUEEZED_TABLE_MARGIN),
+                           margin_raw="추정할 수 없습니다")
+        svc, df = _run_service(POLITICAL_QS, stub)
+        summary = (svc.last_estimation or {})["정치 블록 표"]
+        assert len(df) == 300                         # 실행은 끝난다
+        assert summary["마진 추정"]["적용"] is False
+        assert summary["마진 보정"]["목표 출처"] == "표 행"
+        assert summary["마진 보정"]["적용"] is True
+        assert df["Q2"].notna().all()
+
+
+class TestMarginDetailDisplay:
+    def _summary(self) -> dict:
+        return {
+            "사용": True, "셀 수": 9, "시도": 1, "응답자": 300,
+            "블록별 응답자": {"더불어민주당": 105},
+            "마진 추정": {"적용": True, "표본 수": 2,
+                          "회차": [dict(NUDGED_MARGIN), dict(NUDGED_MARGIN)],
+                          "중앙값": dict(NUDGED_MARGIN),
+                          "산포": {"더불어민주당": 0.04}},
+            "마진 보정": {"적용": True, "목표 출처": "별도 추출",
+                          "보정 전": {"더불어민주당": 0.35, "국민의힘": 0.37},
+                          "목표": {"더불어민주당": 0.40, "국민의힘": 0.30},
+                          "보정 후": {"더불어민주당": 0.40, "국민의힘": 0.30},
+                          "최대편차": 0.001, "반복": 4, "수렴": True,
+                          "질량없는 보기": [], "셀 가중": {"높음×진보": 0.1},
+                          "표 행": {"더불어민주당": 0.35, "국민의힘": 0.37}},
+        }
+
+    def test_tables_have_expected_columns(self):
+        margin_rows, rec_rows = margin_detail_tables(self._summary())
+        assert margin_rows and rec_rows
+        first = margin_rows[0]
+        assert {"보기", "추정 1회차(%)", "추정 2회차(%)", "중앙값·목표(%)",
+                "표 행(%)", "표 행 대비(%p)"} <= set(first)
+        assert first["중앙값·목표(%)"] == pytest.approx(40.0)
+        assert rec_rows[0]["보정 전(%)"] == pytest.approx(35.0)
+        assert rec_rows[0]["보정 후−목표(%p)"] == pytest.approx(0.0)
+
+    def test_empty_when_no_margin_info(self):
+        assert margin_detail_tables({}) == ([], [])
+        assert margin_detail_tables({"사용": True}) == ([], [])
+
+    def test_format_line_mentions_target_source(self):
+        text = format_political_block(self._summary())
+        assert "마진 보정(목표: 별도 추출 2회 중앙값)" in text

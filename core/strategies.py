@@ -30,9 +30,11 @@ from . import providers as providers_mod
 from .party_balance import (MINOR_PARTY_CAP, PartyBalanceTracker,
                             is_party_question)
 from .persona import build_persona_texts, persona_to_text
-from .political_block import (BLOCK_MIN_RESPONDENTS, CELL_LABELS, ROLE_PARTY,
-                              build_block_prompt, detect_political_roles,
-                              parse_block_table, persona_cell,
+from .political_block import (BLOCK_MIN_RESPONDENTS, CELL_LABELS,
+                              MARGIN_CALL_SAMPLES, ROLE_PARTY,
+                              build_block_prompt, build_margin_prompt,
+                              combine_margin_rows, detect_political_roles,
+                              parse_block_table, parse_margin_row, persona_cell,
                               reconcile_party_margin, roles_are_usable,
                               sample_from_block)
 from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
@@ -775,6 +777,49 @@ class ConditionalElicitationStrategy(DistributionElicitationStrategy):
 _TABLE_UNSET = object()
 
 
+def _estimate_overall_margin(ctx: GenerationContext, table: dict,
+                             questions: list[dict]) -> tuple[dict | None, dict]:
+    """표와 **분리해** 전체 응답자 정당 분포(마진)를 2회 추정한다 (이슈 #66).
+
+    표 안의 "전체" 행은 9셀 표를 쓰는 같은 호출의 부산물이라 셀과의 일관성을
+    맞추느라 눌린다. 그래서 마진만 별도 호출로 두 번 받고 보기별 중앙값을
+    IPF 목표로 쓴다(표 행은 교차 확인용으로 계측에만 납긴다).
+
+    실패해도 실행을 죽이지 않는다 — (None, 계측)을 돌려주면 호출부가 표의
+    "전체" 행으로 보정한다(이슈 #64 동작 유지).
+
+    Returns:
+        (target, info) — target이 비면 호출부가 표 행을 쓴다.
+    """
+    roles = (getattr(ctx, "political_roles", None)
+             or detect_political_roles(questions))
+    info: dict = {"적용": False, "호출": 0, "회차": [], "오류": ""}
+    rows: list[dict] = []
+    for i in range(max(1, MARGIN_CALL_SAMPLES)):
+        try:
+            prompt = build_margin_prompt(roles, questions, variant=i)
+            raw = cached_generate(ctx, prompt)
+            rows.append(parse_margin_row(raw, questions))
+            info["호출"] = int(info["호출"]) + 1
+        except Exception as e:      # 한 회차 실패는 나머지 회차로 메꿈다
+            info["오류"] = (str(e) or type(e).__name__)[:200]
+    if not rows:
+        info["사유"] = "별도 마진 추출 2회 모두 실패"
+        return None, info
+    options = [str(o) for o in (table.get("party_options") or [])]
+    target, combine = combine_margin_rows(rows, options)
+    info.update(combine)
+    info["적용"] = True
+    table_row = {str(o): float(v or 0.0)
+                 for o, v in (table.get("overall_party") or {}).items()}
+    if table_row and target:
+        total = sum(table_row.values()) or 1.0
+        info["표 행 대비 최대편차"] = round(max(
+            abs(float(table_row.get(o, 0.0)) / total - target.get(o, 0.0))
+            for o in target), 4)
+    return target, info
+
+
 class BlockJointStrategy(GenerationStrategy):
     """정치 블록 공동 추출 — 관심도×이념 9셀 × (정당 → 직무·견제·전망) 표.
 
@@ -899,6 +944,7 @@ class BlockJointStrategy(GenerationStrategy):
                            for cell, row in table["cells"].items()},
             "direction": dict(table.get("direction") or {}),
             "margin": dict(table.get("margin_reconcile") or {}),
+            "margin_estimation": dict(table.get("margin_estimation") or {}),
             "error": "",
             "table": table,
         }
@@ -921,6 +967,7 @@ class BlockJointStrategy(GenerationStrategy):
             "party_dist": {},
             "direction": {},
             "margin": {},
+            "margin_estimation": {},
             "error": str(err),
             "table": None,
         }
@@ -940,9 +987,15 @@ class BlockJointStrategy(GenerationStrategy):
         # 이슈 #64: 표의 셀별 정당 행을 실제 응답자 셀 비중으로 가중해
         # 전체(마진) 행에 맞춘다 — 총합이 검증되지 않은 표가 Q2를 결정해
         # 정당 방향이 뒤집히는 것을 막는다.
+        # 이슈 #66: 목표 마진은 표 행이 아니라 **별도 추출 2회 중앙값**을 쓴다
+        # (표 행은 셀과의 일관성에 눌린 값이다). 추출이 실패하면 표 행으로
+        # 폴백해 #64 동작을 그대로 유지한다.
+        margin_target, margin_est = _estimate_overall_margin(ctx, table, active)
+        table = dict(table)
+        table["margin_estimation"] = margin_est
         try:
             table, _margin_info = reconcile_party_margin(
-                table, _persona_cell_weights(personas))
+                table, _persona_cell_weights(personas), target=margin_target)
         except Exception as e:          # 보정 실패해도 실행은 죽이지 않는다
             table = dict(table)
             table["margin_reconcile"] = {"적용": False,

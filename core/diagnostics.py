@@ -656,7 +656,78 @@ def format_political_block(summary: dict | None) -> str:
     margin = summary.get("마진 보정") or {}
     if isinstance(margin, dict) and margin.get("적용"):
         text += " · 마진 보정"
+        source = str(margin.get("목표 출처") or "")
+        if source == "별도 추출":
+            samples = int((summary.get("마진 추정") or {}).get("표본 수") or 0)
+            text += f"(목표: 별도 추출 {samples}회 중앙값)" if samples \
+                else "(목표: 별도 추출)"
+        elif source:
+            text += f"(목표: {source})"
     return text
+
+
+def margin_detail_tables(summary: dict | None) -> tuple[list[dict], list[dict]]:
+    """5단계 `마진 보정 상세` expander용 두 표 (이슈 #66).
+
+    Returns:
+        (마진 표, 보정 표). 각각 dict 행 목록(DataFrame 바로 생성 가능).
+        표시할 값이 없으면 빈 목록을 돌려준다.
+
+    마진 표 — 보기별 [별도 추출 1·2회차, 중앙값(목표), 산포, 표 행, 표 행 대비]
+    보정 표 — 보기별 [보정 전, 목표, 보정 후, 편차]
+    값은 모두 퍼센트(%), 소수 첫째 자리다.
+    """
+    summary = summary or {}
+    estimate = summary.get("마진 추정") or {}
+    margin = summary.get("마진 보정") or {}
+    if not isinstance(estimate, dict) or not isinstance(margin, dict):
+        return [], []
+
+    def _pct(value) -> float | None:
+        try:
+            return round(float(value) * 100.0, 1)
+        except (TypeError, ValueError):
+            return None
+
+    options = list((margin.get("목표") or {}).keys())
+    rounds = [r for r in (estimate.get("회차") or []) if isinstance(r, dict)]
+    target_row = estimate.get("중앙값") or {}
+    spread = estimate.get("산포") or {}
+    table_row = margin.get("표 행") or {}
+
+    margin_rows: list[dict] = []
+    for opt in options:
+        if not (target_row or table_row):
+            break
+        row = {"보기": opt}
+        for i, r in enumerate(rounds, start=1):
+            row[f"추정 {i}회차(%)"] = _pct(r.get(opt))
+        if target_row:
+            row["중앙값·목표(%)"] = _pct(target_row.get(opt))
+        if spread:
+            row["산포(%p)"] = _pct(spread.get(opt))
+        if table_row:
+            row["표 행(%)"] = _pct(table_row.get(opt))
+            if target_row:
+                delta = (_pct(table_row.get(opt)) or 0.0) - \
+                    (_pct(target_row.get(opt)) or 0.0)
+                row["표 행 대비(%p)"] = round(delta, 1)
+        margin_rows.append(row)
+
+    before = margin.get("보정 전") or {}
+    after = margin.get("보정 후") or {}
+    reconcile_rows: list[dict] = []
+    for opt in options:
+        if not (before or after):
+            break
+        target = (margin.get("목표") or {}).get(opt)
+        row = {"보기": opt, "보정 전(%)": _pct(before.get(opt)),
+               "목표(%)": _pct(target), "보정 후(%)": _pct(after.get(opt))}
+        if after and target is not None:
+            row["보정 후−목표(%p)"] = round(
+                (_pct(after.get(opt)) or 0.0) - (_pct(target) or 0.0), 1)
+        reconcile_rows.append(row)
+    return margin_rows, reconcile_rows
 
 
 def compute_anchor_mismatch(df: pd.DataFrame,
