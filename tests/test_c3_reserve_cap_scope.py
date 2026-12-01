@@ -413,13 +413,20 @@ class TestWiringOnRealQuestionnaires:
         return {"id": qid, "text": "문항", "type": "single", "options": options}
 
     def test_684_q2_low_interest_is_untouched(self):
-        _, out, info, log = self._info(
-            self._q("Q2", Q684["Q2"]),
+        """이슈 #68 계약: 정당 지지 문항은 유보 상한 경로에서 빠진다.
+
+        예전에는 호출만 하고 `only_nonopinion_substantive`로 거절되어
+        로그를 남겼는데(7차 133건), 그 로그가 "상한이 무당을 눌렀다"로
+        오독됐다. 이제는 (probs, None)·로그 없음이다.
+        """
+        probs, out, info, log = self._info(
+            {"id": "Q2", "text": "현재 어느 정당을 지지하십니까?",
+             "type": "single", "options": Q684["Q2"]},
             [0.10, 0.10, 0.02, 0.01, 0.01, 0.01, 0.75], "낮음")
-        assert info["capped"] is False
-        assert info["reason"] == "only_nonopinion_substantive"
+        assert info is None
+        assert log is None
+        assert out is probs
         assert out[NO_PARTY_RESERVE] == pytest.approx(0.75)
-        assert log and log[-1]["reason"] == "only_nonopinion_substantive"
 
     def test_684_q1_low_interest_is_capped_by_composite_tier(self):
         """4차 ② 이후 계약: Q1의 복합 라벨('어느 쪽도 아니다 / 잘 모르겠다')은

@@ -418,7 +418,12 @@ def build_margin_prompt(roles: dict[str, str], questions: list[dict] | None = No
 1) 이 조사 시점과 가장 가까운 공개 정당 지지도 조사의
    분포를 알고 있으면 그 수치를 근거로 쓰세요. 모르면 최근 추세로 추정하세요.
 2) 무당·유보("지지하는 정당 없다 / 잘 모르겠다")는 실제 응답 범주입니다.
-   실제 조사에서 관측되는 크기로 두고, 0이나 아주 작은 값으로 만들지 마세요.
+   주요 정당 지지율의 **잔여로 계산하지 마세요**. 이 조사 시점에 관측되는
+   무당·유보 비율을 먼저 정하고, 정당 지지율을 그에 맞춰 제시하세요.
+   실제 조사에서 관측되는 크기로 두고, 0이나 아주 작은 값으로 만들지
+   마세요. 기존 정당 지지율을 그대로 나열하면 합이 1을 넘을 수 있습니다 —
+   무당·유보를 깎아 합을 맞추지 말고, 두 덩어리(정당 / 무당·유보)를 각각
+   제시한 뒤 함께 1이 되게 조정하세요.
 3) 보기별 비중은 합이 1이 되게 맞추세요.
 
 [출력 형식]
@@ -880,6 +885,140 @@ def combine_margin_rows(rows: list[dict] | None,
         "사용": "중앙값",
     }
     return target, info
+
+
+# ---------------------------------------------------------------------------
+# 무당·유보 목표 보정 (이슈 #68)
+#
+# 7차 검증에서 Q2 무당·유보가 실측보다 10%p 넘게 낮게 잡히자, 그 부족분이
+# 민주·국힘을 비례 팽창시켜 Q2 TVD를 키웠다. 원인은
+# 유보 상한이 아니라 **IPF 목표값**이었다(유보 상한은 정당 문항의 무당을
+# 건드리지 않는다 — `apply_reserve_cap`의 `only_nonopinion_substantive`).
+# 표의 셀 정당 행을 셀 비중으로 가중한 무당은 31.4%였는데, 별도 마진 추출이
+# 11%를 내면서 그 열을 20%p 끌어내렸다.
+#
+# 두 추정은 편향 방향이 반대다:
+#   · 별도 추출(무조건부 회상)은 정당 지지율 합을 100에 맞추느라 무당을
+#     **잔여로 계산해 과소** 쪽으로 기운다(7차 8·14 → 중앙값 11, 표 행 12).
+#   · 표 셀가중(조건부 구조)은 셀마다 행 합이 1이라 무당을 **과대** 쪽으로
+#     기운다(7차 31.4).
+# 어느 쪽도 실측을 알 수 없으므로 50:50 산술평균이 편향을 상쇄하는 중립적
+# 선택이다. 무당·유보 **외** 보기는 7차에서 얻은 방향 교정을 보존하도록
+# (1−u)에 비례해 스케일한다(IPF가 다시 목표에 맞춘다).
+#
+# 벤치마크 수치를 넣지 않는다(tests/forbidden_tokens.txt 가드 유지).
+# ---------------------------------------------------------------------------
+UNDECIDED_BLEND_WEIGHT = 0.5
+
+# 비율 하한/상한 여유 (확률 1 기준).
+UNDECIDED_EPS = 1e-9
+
+
+def cell_weighted_party(table: dict | None,
+                        weights: dict | None = None) -> dict[str, float]:
+    """표의 셀 정당 행을 셀 비중으로 가중한 분포 (IPF `보정 전`과 같은 정의).
+
+    `reconcile_party_margin`의 집계와 같은 규칙을 쓴다: 셀 행을 합 1로
+    정규화한 뒤, 실제 응답자 셀 비중(없으면 균등)으로 가중해 더한다.
+    두 경로가 어긋나면 계측이 거짓말을 하므로 테스트가 이 일치를 고정한다.
+
+    Args:
+        table:   `parse_block_table` 반환값.
+        weights: {셀: 인원}. 없거나 모두 0이면 셀을 균등 가중한다.
+
+    Returns:
+        {보기: 비중}. 표·보기가 없으면 빈 dict.
+    """
+    if not isinstance(table, dict):
+        return {}
+    cells = table.get("cells") or {}
+    options = [str(o) for o in (table.get("party_options") or [])]
+    if not cells or not options:
+        return {}
+    given = {str(k): float(v or 0.0) for k, v in (weights or {}).items()}
+    w = {c: max(0.0, given.get(c, 0.0)) for c in cells}
+    total_w = sum(w.values())
+    if total_w <= 0:
+        w = {c: 1.0 for c in cells}
+        total_w = float(len(w))
+    w = {c: v / total_w for c, v in w.items()}
+    out = {o: 0.0 for o in options}
+    for cell, row in cells.items():
+        probs = _normalize({o: float(((row.get("party") or {}).get(o, 0.0)) or 0.0)
+                            for o in options})
+        for o in options:
+            out[o] += w[cell] * probs.get(o, 0.0)
+    return out
+
+
+def blend_undecided_margin(target: dict | None,
+                           table_dist: dict | None,
+                           options: list[str] | None = None,
+                           weight: float = UNDECIDED_BLEND_WEIGHT
+                           ) -> tuple[dict, dict]:
+    """무당·유보 목표를 `별도 추출`과 `표 셀가중`의 산술평균으로 보정한다.
+
+    무당·유보 보기만 평균값으로 옮기고, 나머지 보기는 그 나머지(1−u)에
+    비례해 스케일한다 — 상대 구조(민주:국힘:군소)는 그대로다.
+
+    Args:
+        target:     별도 추출 중앙값 {보기: 확률} (합 1 권장 — 내부에서 정규화).
+        table_dist: `cell_weighted_party` 결과.
+        options:    유효 보기 목록. 없으면 target의 키를 쓴다.
+        weight:     별도 추출 쪽 가중치(0~1). 기본 0.5(중립).
+
+    Returns:
+        (new_target, info). info:
+        {"적용됨", "사유", "가중", "별도 추출", "표 셀가중", "적용",
+         "변화(%p)", "무당 보기"}
+        표에 무당 질량이 없거나 별도 추출 무당이 0이면 **아무것도 바꾸지
+        않는다**(조용한 창작 금지) — target을 정규화한 사본을 그대로 돌려준다.
+    """
+    dist = {str(o): float(v or 0.0) for o, v in (target or {}).items()}
+    info: dict = {"적용됨": False, "사유": "", "가중": round(float(weight), 4),
+                  "별도 추출": 0.0, "표 셀가중": 0.0, "적용": 0.0,
+                  "변화(%p)": 0.0, "무당 보기": []}
+    if not dist:
+        info["사유"] = "목표 없음"
+        return dist, info
+    dist = _normalize(dist)
+    opts = [str(o) for o in (options or dist.keys())]
+    und = [o for o in opts if o in dist and is_none_option(o)]
+    info["무당 보기"] = list(und)
+    if not und:
+        info["사유"] = "무당·유보 보기 없음"
+        return dist, info
+    u_sep = sum(dist[o] for o in und)
+    u_table = sum(max(0.0, float((table_dist or {}).get(o, 0.0) or 0.0))
+                  for o in und)
+    info["별도 추출"] = round(u_sep, 6)
+    info["표 셀가중"] = round(u_table, 6)
+    info["적용"] = round(u_sep, 6)
+    if u_sep <= UNDECIDED_EPS:
+        info["사유"] = "별도 추출 무당 없음"
+        return dist, info
+    if u_table <= UNDECIDED_EPS:
+        info["사유"] = "표에 무당 질량 없음"
+        return dist, info
+    if u_sep >= 1.0 - UNDECIDED_EPS:
+        info["사유"] = "무당이 전체 분포"
+        return dist, info
+    w = min(max(float(weight), 0.0), 1.0)
+    applied = w * u_sep + (1.0 - w) * u_table
+    applied = min(max(applied, UNDECIDED_EPS), 1.0 - UNDECIDED_EPS)
+    if abs(applied - u_sep) <= UNDECIDED_EPS:
+        info["사유"] = "변화 없음"
+        return dist, info
+    scale = (1.0 - applied) / (1.0 - u_sep)
+    out: dict[str, float] = {}
+    for o, v in dist.items():
+        out[o] = applied * (v / u_sep) if o in und else v * scale
+    out = _normalize(out)
+    info["적용됨"] = True
+    info["적용"] = round(sum(out[o] for o in und), 6)
+    info["변화(%p)"] = round((info["적용"] - info["별도 추출"]) * 100.0, 2)
+    info["사유"] = "혼합 적용"
+    return out, info
 
 
 def reconcile_party_margin(table: dict | None, weights: dict | None = None,
