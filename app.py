@@ -3891,6 +3891,14 @@ def step5():
                 _m = _pb_block.get("마진 보정") or {}
                 _m_est = _pb_block.get("마진 추정") or {}
                 _bits = []
+                _und = _m_est.get("무당 목표") or {}
+                if isinstance(_und, dict) and _und.get("적용됨"):
+                    _bits.append(
+                        "무당·유보 목표 보정: 별도 추출 "
+                        f"{float(_und.get('별도 추출') or 0) * 100:.1f}% · "
+                        "표 셀가중 "
+                        f"{float(_und.get('표 셀가중') or 0) * 100:.1f}% → 적용 "
+                        f"{float(_und.get('적용') or 0) * 100:.1f}%")
                 if _m.get("목표 출처"):
                     _bits.append(f"목표 출처 {_m.get('목표 출처')}")
                 if _m_est.get("표본 수"):

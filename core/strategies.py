@@ -32,7 +32,8 @@ from .party_balance import (MINOR_PARTY_CAP, PartyBalanceTracker,
 from .persona import build_persona_texts, persona_to_text
 from .political_block import (BLOCK_MIN_RESPONDENTS, CELL_LABELS,
                               MARGIN_CALL_SAMPLES, ROLE_PARTY,
-                              build_block_prompt, build_margin_prompt,
+                              blend_undecided_margin, build_block_prompt,
+                              build_margin_prompt, cell_weighted_party,
                               combine_margin_rows, detect_political_roles,
                               parse_block_table, parse_margin_row, persona_cell,
                               reconcile_party_margin, roles_are_usable,
@@ -307,9 +308,11 @@ def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
       - **복합 라벨**(중도+유보 한 보기): **전 관심도** — COMPOSITE_CAP_BY_LEVEL
         (티어 값의 단일 출처는 reserve_cap.py). 보기 라벨이 683/684 Q1처럼
         '어느 쪽도 아니다 / 잘 모르겠다(의견 유보)'인 경우다.
-      - **정당 지지 문항은 복합 상한 제외** — 무당은 실제 응답 범주이고
-        683에선 오히려 부족하다(①-A가 늘리는 방향). 역할 판정은
-        party_balance.is_party_question.
+      - **정당 지지 문항은 상한 경로에서 제외**(이슈 #68) — 무당은 실제 응답
+        범주이고, 이 문항의 무당은 표/마진 목표와 군소정당 상한이 다룬다.
+        호출부에 (probs, None)을 돌리고 로그도 남기지 않는다(예전에는 호출만
+        하고 `only_nonopinion_substantive`로 거절돼, 그 로그가 "상한이 무당을
+        눌렀다"로 오독됐다). 역할 판정은 party_balance.is_party_question.
 
     상한 대상(순수·복합)이 없는 문항·수준은 (probs, None)을 반환하고 로그도
     남기지 않는다 — 기존 배선 계약(낮음만 로그)을 유지하기 위함이다.
@@ -320,9 +323,17 @@ def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
         # 청소년 모드(#15): 관심도가 None이라 cap_for_level(None)이
         # 기본 유보 상한(reserve_cap.DEFAULT_RESERVE_CAP)을 조용히 걸게 된다.
         return probs, None
+    if is_party_question(q):
+        # 이슈 #68: 정당 지지 문항은 유보 상한 경로에서 **아예 빠진다**.
+        # 무당·유보는 실제 응답 범주이고, 이 문항의 무당은 표/마진 목표와
+        # 군소정당 상한이 다룬다. 예전에는 호출은 하되 `only_nonopinion_
+        # substantive`로 거절되어 로그만 쌓았고(7차 133건), 그 줄이
+        # "유보 상한이 무당을 눌렀다"로 오독됐다(6차·7차 기록). 동작은 같고
+        # 계측만 정직해진다.
+        return probs, None
     pure_cap = cap_for_level("낮음") if level == "낮음" else NO_CAP
     composite_cap = None
-    if (not is_party_question(q)) and composite_labels(options):
+    if composite_labels(options):
         composite_cap = composite_cap_for_level(level)
     if pure_cap >= NO_CAP and composite_cap is None:
         return probs, None
@@ -778,15 +789,26 @@ _TABLE_UNSET = object()
 
 
 def _estimate_overall_margin(ctx: GenerationContext, table: dict,
-                             questions: list[dict]) -> tuple[dict | None, dict]:
+                             questions: list[dict],
+                             weights: dict | None = None
+                             ) -> tuple[dict | None, dict]:
     """표와 **분리해** 전체 응답자 정당 분포(마진)를 2회 추정한다 (이슈 #66).
 
     표 안의 "전체" 행은 9셀 표를 쓰는 같은 호출의 부산물이라 셀과의 일관성을
     맞추느라 눌린다. 그래서 마진만 별도 호출로 두 번 받고 보기별 중앙값을
     IPF 목표로 쓴다(표 행은 교차 확인용으로 계측에만 납긴다).
 
+    이슈 #68: 무당·유보 보기만은 이 중앙값과 표 셀가중값의 산술평균으로
+    보정한다(`blend_undecided_margin`) — 무조건부 회상은 무당을 잔여로
+    계산해 과소, 셀 조건부 합은 과대 쪽으로 기울기 때문이다. 보정했을 때는
+    계측의 `중앙값`이 **실제 적용 목표**가 되고 원값은 `별도 추출 중앙값`에
+    남는다(5단계 표·캡션이 한 값을 가리키게 하기 위함).
+
     실패해도 실행을 죽이지 않는다 — (None, 계측)을 돌려주면 호출부가 표의
     "전체" 행으로 보정한다(이슈 #64 동작 유지).
+
+    Args:
+        weights: {셀: 인원} — 표 셀가중값 계산용(없으면 균등 가중).
 
     Returns:
         (target, info) — target이 비면 호출부가 표 행을 쓴다.
@@ -810,6 +832,15 @@ def _estimate_overall_margin(ctx: GenerationContext, table: dict,
     target, combine = combine_margin_rows(rows, options)
     info.update(combine)
     info["적용"] = True
+    # 이슈 #68: 무당·유보 목표 보정 — 별도 추출 중앙값과 표 셀가중의 평균.
+    blended, und_info = blend_undecided_margin(
+        target, cell_weighted_party(table, weights), options)
+    info["무당 목표"] = und_info
+    if und_info.get("적용됨"):
+        info["별도 추출 중앙값"] = {o: round(float(v), 4)
+                                   for o, v in target.items()}
+        target = blended
+        info["중앙값"] = {o: round(float(v), 4) for o, v in target.items()}
     table_row = {str(o): float(v or 0.0)
                  for o, v in (table.get("overall_party") or {}).items()}
     if table_row and target:
@@ -990,7 +1021,8 @@ class BlockJointStrategy(GenerationStrategy):
         # 이슈 #66: 목표 마진은 표 행이 아니라 **별도 추출 2회 중앙값**을 쓴다
         # (표 행은 셀과의 일관성에 눌린 값이다). 추출이 실패하면 표 행으로
         # 폴백해 #64 동작을 그대로 유지한다.
-        margin_target, margin_est = _estimate_overall_margin(ctx, table, active)
+        margin_target, margin_est = _estimate_overall_margin(
+            ctx, table, active, _persona_cell_weights(personas))
         table = dict(table)
         table["margin_estimation"] = margin_est
         try:

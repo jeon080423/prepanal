@@ -35,7 +35,8 @@ from core.strategies import (
 # 상한 대상은 **순수 유보** 보기다. 684/683 Q1·Q2의 복합 라벨
 # ('어느 쪽도 아니다 / 잘 모르겠다(의견 유보)', '지지하는 정당 없다 / 잘 모르겠다')은
 # 실질 비의견 선택지라 상한 대상이 아니다 — 범위 분리 검증은
-# tests/test_c3_reserve_cap_scope.py 참고.
+# tests/test_c3_reserve_cap_scope.py 참고. 이슈 #68부터는 정당 지지 문항
+# 자체가 상한 경로에서 빠진다(Q2_ANCHOR의 '잘 모르겠다'도 상한 대상 아님).
 HOLDOUT_Q1 = "잘 모르겠다(의견 유보)"
 HOLDOUT_Q2 = "잘 모르겠다"
 
@@ -235,16 +236,17 @@ class TestConditionalGenerateCapping:
         assert len(ctx.batch_estimates) == 6
         anchor_est = [r["Q2"][HOLDOUT_Q2] for r in ctx.batch_estimates[:3]]
         rest_est = [r["Q1"][HOLDOUT_Q1] for r in ctx.batch_estimates[3:]]
-        assert anchor_est[0] == pytest.approx(0.20)  # 낮음 앵커 — 눌림
+        # 이슈 #68: 정당 지지 문항은 상한 경로에서 빠졌다 — 낮음 앵커도 그대로.
+        assert anchor_est[0] == pytest.approx(0.30)  # 낮음 앵커 — 상한 없음
         assert anchor_est[1] == pytest.approx(0.30)  # 보통 — 그대로
         assert anchor_est[2] == pytest.approx(0.30)  # 미상 — 그대로
         assert rest_est[0] == pytest.approx(0.20)    # 낮음 나머지 — 눌림
         assert rest_est[1] == pytest.approx(0.30)
         assert rest_est[2] == pytest.approx(0.30)
-        # cap_log: 낮음 응답자의 앵커 1건 + 나머지 1건 = 2건.
-        assert len(ctx.cap_log) == 2
+        # cap_log: 낮음 응답자의 나머지(Q1) 1건만. 정당 문항은 로그도 없다.
+        assert len(ctx.cap_log) == 1
         assert all(i["capped"] for i in ctx.cap_log)
-        assert summarize_cap_log(ctx.cap_log)["상한 적용 건수"] == 2
+        assert summarize_cap_log(ctx.cap_log)["상한 적용 건수"] == 1
 
     def test_no_anchor_falls_back_to_distribution_path(self):
         """앵커가 없으면 Conditional은 Distribution generate로 위임하는데,

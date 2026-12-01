@@ -663,6 +663,9 @@ def format_political_block(summary: dict | None) -> str:
                 else "(목표: 별도 추출)"
         elif source:
             text += f"(목표: {source})"
+        und = (summary.get("마진 추정") or {}).get("무당 목표") or {}
+        if isinstance(und, dict) and und.get("적용됨"):
+            text += " · 무당·유보 혼합"
     return text
 
 
@@ -676,6 +679,10 @@ def margin_detail_tables(summary: dict | None) -> tuple[list[dict], list[dict]]:
     마진 표 — 보기별 [별도 추출 1·2회차, 중앙값(목표), 산포, 표 행, 표 행 대비]
     보정 표 — 보기별 [보정 전, 목표, 보정 후, 편차]
     값은 모두 퍼센트(%), 소수 첫째 자리다.
+
+    이슈 #68: 무당·유보 보정이 적용된 실행에서는 `중앙값·목표` 열이 **실제
+    적용 목표**(별도 추출과 표 셀가중의 평균)다 — 원값은 `마진 추정`의
+    "별도 추출 중앙값"에 남는다.
     """
     summary = summary or {}
     estimate = summary.get("마진 추정") or {}
