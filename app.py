@@ -3725,6 +3725,7 @@ def step5():
     # 진단 findings를 먼저 계산한다 — 최상단 KPI(진단 경고 건수)가 쓰므로
     # 미리보기보다 앞에서 한 번만 계산하고 아래에서 재사용한다.
     from core.diagnostics import (diagnose, format_cap_summary, format_political_block,
+                                  margin_detail_tables,
                                   reference_distribution_from_records)
     panel_ref = None
     if store.get("persona_source") == "nemotron":
@@ -3874,6 +3875,39 @@ def step5():
     _pb_block = (store.get("gen_estimation") or {}).get("정치 블록 표")
     if isinstance(_pb_block, dict) and _pb_block:
         st.metric("정치 블록 표", format_political_block(_pb_block))
+        # 이슈 #66 계측 노출: 마진 상세(별도 추출 회차·중앙값·표 행 대비,
+        # 보정 전/목표/보정 후·최대편차)를 실행 직후 화면에서 바로 본다.
+        _margin_rows, _reconcile_rows = margin_detail_tables(_pb_block)
+        if _margin_rows or _reconcile_rows:
+            with st.expander("마진 보정 상세 (정치 블록 표)", expanded=True):
+                if _margin_rows:
+                    st.caption("전체(마진) 별도 추출 — 회차별 값과 표 행 비교 (%)")
+                    st.dataframe(pd.DataFrame(_margin_rows),
+                                 use_container_width=True, hide_index=True)
+                if _reconcile_rows:
+                    st.caption("셀 가중 마진 정합(IPF) — 보정 전 / 목표 / 보정 후 (%)")
+                    st.dataframe(pd.DataFrame(_reconcile_rows),
+                                 use_container_width=True, hide_index=True)
+                _m = _pb_block.get("마진 보정") or {}
+                _m_est = _pb_block.get("마진 추정") or {}
+                _bits = []
+                if _m.get("목표 출처"):
+                    _bits.append(f"목표 출처 {_m.get('목표 출처')}")
+                if _m_est.get("표본 수"):
+                    _bits.append(f"별도 추출 {_m_est.get('표본 수')}회")
+                if _m.get("최대편차") is not None:
+                    _bits.append(f"최대편차 {float(_m.get('최대편차')) * 100:.1f}%p")
+                if _m.get("반복"):
+                    _bits.append(f"반복 {_m.get('반복')}회")
+                if _m:
+                    _bits.append("수렴 " + ("O" if _m.get("수렴") else "X"))
+                if _m.get("질량없는 보기"):
+                    _bits.append("질량없는 보기 " + ", ".join(_m["질량없는 보기"]))
+                if _bits:
+                    st.caption(" · ".join(_bits))
+                if _m_est and not _m_est.get("적용", True):
+                    st.caption("별도 마진 추출 실패 → 표의 전체 행으로 보정했습니다."
+                               f" ({_m_est.get('사유') or _m_est.get('오류') or '-'})")
 
     meta = store.get("gen_meta") or {}
     st.caption(SYNTH_LABEL + " 생성 정보는 합성 응답 생성 기록입니다.")

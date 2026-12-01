@@ -115,6 +115,14 @@ PERCENT_SUM_RANGE = (90.0, 110.0)
 # 표 안의 무조건부 전체 분포(마진) 행 키 — 모델이 조금 다르게 써도 받는다.
 MARGIN_LABELS = ("전체", "전체 분포", "전체 마진", "overall", "total")
 
+# 별도 마진 추출(이슈 #66) — 표와 분리해 전체 응답자 정당 분포만 2회 받는다.
+# 표 안의 "전체" 행은 셀 분포와의 일관성을 맞추느라 눌리므로(6차 검증),
+# 마진만은 자기 호출로 독립 추정하고 2회 중앙값을 쓴다.
+MARGIN_CALL_SAMPLES = 2
+
+# 마진 프롬프트 식별 표지 — 테스트·계측에서 표 프롬프트와 구분한다.
+MARGIN_PROMPT_MARKER = "[전체 분포(마진) 추정]"
+
 # 마진 정합(IPF) — 목표 편차(확률 1 기준)와 반복 상한.
 MARGIN_TOL = 1e-3
 MARGIN_MAX_ITER = 200
@@ -360,6 +368,66 @@ JSON 객체로만 출력하세요. 설명이나 코드펜스 없이 아래 형�
 - 보기 문자열은 위 보기 목록의 문자열을 그대로 복사하세요(예시의 "<보기>" 자리에).
 - 확률은 0~1 사이 실수로 쓰고, 각 행의 합은 1로 맞추세요.
 - 없는 셀·없는 블록·없는 문항을 빼지 마세요. 모두 채우세요."""
+
+
+# ---------------------------------------------------------------------------
+# 프롬프트 — 전체(마진) 별도 추출 (이슈 #66)
+# ---------------------------------------------------------------------------
+def build_margin_prompt(roles: dict[str, str], questions: list[dict] | None = None,
+                        variant: int = 0) -> str:
+    """전체 응답자의 정당 지지 분포만 따로 추정하는 프롬프트.
+
+    표 프롬프트(`build_block_prompt`)와 분리해 호출한다. 표 안에서 "전체"
+    행을 부산물로 받으면 셀 분포와의 일관성을 맞추느라 총합이 눌리고, 그
+    눌린 값이 IPF 목표가 되어 Q2 총합이 조용히 기울었다(6차 검증). 마진은
+    모집단 모수이므로 앱의 학습분포 경로와 같은 선에서 따로 추정한다.
+
+    Args:
+        roles: {qid: 역할} — 정당 지지 역할 문항을 찾는 데만 쓴다.
+        questions: 문항 목록.
+        variant: 회차(0부터). 0이 아니면 독립 추정을 알리는 한 줄과 함께
+                 프롬프트가 달라져 캐시 키도 달라진다(2회 표본 확보).
+
+    Returns:
+        프롬프트 문자열. 정당 문항이 없으면 ValueError.
+    """
+    by_id = {str(q.get("id")): q for q in (questions or [])
+             if isinstance(q, dict)}
+    party_qid = next((qid for qid, r in (roles or {}).items()
+                      if r == ROLE_PARTY), None)
+    party_q = by_id.get(party_qid) if party_qid else None
+    if not isinstance(party_q, dict):
+        raise ValueError("마진 추출: 정당 지지 문항을 찾을 수 없습니다.")
+    fragment = get_question_type(party_q.get("type", "single")) \
+        .dist_prompt_fragment(party_q)
+    repeat = ""
+    if variant:
+        repeat = (
+            f"\n(같은 추정의 {variant + 1}회차입니다. 다른 회차 결과는 보지 못한 "
+            "상태로 독립적으로 추정하세요.)")
+    return f"""당신은 한국 여론조사 방법론 전문가입니다.
+아래 한 문항에 대해, 응답자를 셀이나 집단으로 나누지 않은 **전체 응답자**
+(전국 성인)의 정당 지지 분포 하나를 추정하세요.{repeat}
+
+{MARGIN_PROMPT_MARKER}
+
+[문항]
+{fragment}
+
+[요구]
+1) 이 조사 시점과 가장 가까운 공개 정당 지지도 조사(예: 한국갤럽 정기 조사)의
+   분포를 알고 있으면 그 수치를 근거로 쓰세요. 모르면 최근 추세로 추정하세요.
+2) 무당·유보("지지하는 정당 없다 / 잘 모르겠다")는 실제 응답 범주입니다.
+   실제 조사에서 관측되는 크기로 두고, 0이나 아주 작은 값으로 만들지 마세요.
+3) 보기별 비중은 합이 1이 되게 맞추세요.
+
+[출력 형식]
+JSON 객체로만 출력하세요. 설명이나 코드펜스 없이 아래 형식 그대로:
+{{"전체": {{"party": {{"<보기>": 0.3, "<보기>": 0.2}}}}}}
+
+- 보기 문자열은 위 보기 목록의 문자열을 그대로 복사하세요.
+- 확률은 0~1 사이 실수로 쓰고, 합은 1로 맞추세요.
+- 셀(관심도·성향) 키는 넣지 마세요. 전체 응답자 분포 하나만 출력합니다."""
 
 
 # ---------------------------------------------------------------------------
@@ -739,12 +807,85 @@ def parse_block_table(raw, cells=CELL_LABELS,
     return table
 
 
+def parse_margin_row(raw, questions: list[dict] | None = None
+                     ) -> dict[str, float]:
+    """별도 마진 추출 원출력 → 검증된 {보기: 확률}.
+
+    `{"전체": {"party": {...}}}` 형태를 기본으로 받되, 래퍼가 한 단계
+    더 있거나 최상위가 보기→확률인 경우도 읽는다. 합·미매칭 검증은 표
+    파싱과 같은 규칙(`_row_probs`)이다 — 실패하면 ValueError(재시도·폴백).
+    """
+    roles = detect_political_roles(questions)
+    by_id = {str(q.get("id")): q for q in (questions or []) if isinstance(q, dict)}
+    party_qid = next((qid for qid, r in roles.items() if r == ROLE_PARTY), None)
+    party_q = by_id.get(party_qid) if party_qid else None
+    if not isinstance(party_q, dict):
+        raise ValueError("마진 추출: 정당 지지 문항을 찾을 수 없습니다.")
+    obj = _loads_object(raw)
+    row = _find_margin_row(obj)
+    if row is None:
+        inner = _find_nested_cells(obj, CELL_LABELS)
+        if inner is not obj:
+            row = _find_margin_row(inner)
+    raw_party = None
+    if isinstance(row, dict):
+        raw_party = _pick_row(row, ("party", "정당", "정당지지", "정당_지지"))
+    options = get_question_type("single").options_for(party_q)
+    norm_options = {_norm_key(o) for o in options}
+    if raw_party is None and isinstance(row, dict) and any(
+            _norm_key(k) in norm_options for k in row):
+        raw_party = row          # "전체" 아래에 party 래퍼 없이 보기→확률
+    if raw_party is None and any(_norm_key(k) in norm_options for k in obj):
+        raw_party = obj          # 최상위가 바로 보기→확률
+    if not isinstance(raw_party, dict):
+        raise ValueError("마진 추출: 전체(마진) 행에서 정당 분포를 찾지 "
+                         "못했습니다.")
+    return _row_probs(party_q, raw_party, "마진")
+
+
 # ---------------------------------------------------------------------------
 # 마진 정합 — 셀 행을 전체 분포에 맞춰 비율 보정 (이슈 #64)
 # ---------------------------------------------------------------------------
+def combine_margin_rows(rows: list[dict] | None,
+                        options: list[str] | None = None
+                        ) -> tuple[dict, dict]:
+    """여러 회차 마진 추정 → 보기별 중앙값(2표본이면 평균) 목표 + 계측.
+
+    중앙값을 쓰는 이유: 회차 간 산포가 큰 보기(모델이 조사 수치를 확신하지
+    못하는 보기)에서 평균이 한 회차의 튐에 끌리지 않게 하기 위함이다.
+
+    Returns:
+        (target, info). target은 합 1로 정규화된 {보기: 확률}. info는
+        {"표본 수", "회차", "중앙값", "산포", "사용"}.
+    """
+    rows = [r for r in (rows or []) if isinstance(r, dict) and r]
+    if not rows:
+        return {}, {"표본 수": 0, "사용": "없음"}
+    opts = list(options or sorted({str(o) for r in rows for o in r}))
+    med: dict[str, float] = {}
+    spread: dict[str, float] = {}
+    for o in opts:
+        vals = sorted(float(r.get(o, 0.0) or 0.0) for r in rows)
+        n = len(vals)
+        med[o] = (vals[n // 2] if n % 2
+                  else (vals[n // 2 - 1] + vals[n // 2]) / 2.0)
+        spread[o] = round(vals[-1] - vals[0], 4)
+    target = _normalize(med)
+    info = {
+        "표본 수": len(rows),
+        "회차": [{str(o): round(float(v), 4) for o, v in r.items()}
+                 for r in rows],
+        "중앙값": {o: round(float(v), 4) for o, v in target.items()},
+        "산포": spread,
+        "사용": "중앙값",
+    }
+    return target, info
+
+
 def reconcile_party_margin(table: dict | None, weights: dict | None = None,
                            tol: float = MARGIN_TOL,
-                           max_iter: int = MARGIN_MAX_ITER
+                           max_iter: int = MARGIN_MAX_ITER,
+                           target: dict | None = None
                            ) -> tuple[dict, dict]:
     """표의 셀별 정당 행을 응답자 셀 비중으로 가중해 **전체(마진)** 에 맞춘다.
 
@@ -757,6 +898,9 @@ def reconcile_party_margin(table: dict | None, weights: dict | None = None,
                  없거나 모두 0이면 셀을 균등 가중한다.
         tol:     허용 편차(확률 1 기준).
         max_iter: 반복 상한.
+        target:  목표 마진(확률). 주어지면 표의 "전체" 행 대신 이 값을 쓴다
+                 (별도 마진 추출 — 이슈 #66). 표에 "전체" 행이 없으면 여전히
+                 보정하지 않는다(마진 없는 표는 쓰지 않는다는 불변식).
 
     Returns:
         (new_table, info). info는 계측용:
@@ -768,10 +912,16 @@ def reconcile_party_margin(table: dict | None, weights: dict | None = None,
     """
     if not isinstance(table, dict) or not table.get("cells"):
         return table, {"적용": False, "사유": "표 없음"}
-    target_raw = table.get("overall_party") or {}
+    table_target = table.get("overall_party") or {}
     options = [str(o) for o in (table.get("party_options") or [])]
-    if not options or not target_raw:
+    if not options or not table_target:
         return table, {"적용": False, "사유": "전체(마진) 행 없음"}
+    source = "표 행"
+    target_raw = table_target
+    if isinstance(target, dict) and target and any(
+            float(v or 0.0) > 0.0 for v in target.values()):
+        target_raw = target
+        source = "별도 추출"
 
     cells = table["cells"]
     given = {str(k): float(v or 0.0) for k, v in (weights or {}).items()}
@@ -827,6 +977,7 @@ def reconcile_party_margin(table: dict | None, weights: dict | None = None,
     new_table["fallback"] = fallback
     info = {
         "적용": True,
+        "목표 출처": source,
         "셀 가중": {c: round(w[c], 4) for c in w},
         "보정 전": {o: round(before[o], 4) for o in options},
         "목표": {o: round(target[o], 4) for o in options},
@@ -839,6 +990,14 @@ def reconcile_party_margin(table: dict | None, weights: dict | None = None,
                         if target[o] > 0
                         and sum(w[c] * rows[c].get(o, 0.0) for c in rows) <= 0],
     }
+    if source != "표 행":
+        # 별도 추출 목표와 표 자체 "전체" 행이 얼마나 어긋났는지 — 표 행이
+        # 셀과의 일관성에 눌린 정도를 보여주는 계측이다.
+        row_probs = _normalize({o: float(table_target.get(o, 0.0) or 0.0)
+                                for o in options})
+        info["표 행"] = {o: round(row_probs[o], 4) for o in options}
+        info["표 행 최대편차"] = round(
+            max(abs(row_probs[o] - target[o]) for o in options), 4)
     new_table["margin_reconcile"] = info
     return new_table, info
 
@@ -973,6 +1132,7 @@ def summarize_political_block(log: dict | None) -> dict:
         "셀별 정당 분포": party_dist,
         "블록×견제방향": log.get("direction") or {},
         "마진 보정": log.get("margin") or {},
+        "마진 추정": log.get("margin_estimation") or {},
         "표": None,
     }
     if used:
