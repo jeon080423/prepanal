@@ -862,7 +862,7 @@ class TestMarginPromptAndParse:
     def test_prompt_has_no_benchmark_numbers(self):
         prompt = build_margin_prompt(detect_political_roles(POLITICAL_QS),
                                      POLITICAL_QS)
-        for token in ("37", "30%", "26%", "갤럽 684"):
+        for token in ("37", "30%", "26%", "갤럽", "갤럽 684"):
             assert token not in prompt
 
     def test_second_variant_differs_for_independent_sample(self):
