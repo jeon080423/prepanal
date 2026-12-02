@@ -1921,7 +1921,7 @@ def _render_landing():
     )
     # 상단 네비: 로고 + 메뉴 + 로그인만 ('무료로 시작하기' 버튼 삭제)
     # 네비 4개 항목을 하나의 HTML 블록으로 통일해 줄·폰트를 맞춤.
-    # '모델 대표성'는 쿼리파라미터 링크(?page=product)로 상세 페이지로 이동,
+    # '대표성'는 쿼리파라미터 링크(?page=product)로 상세 페이지로 이동,
     # 기능·요금제·문의는 섹션 앵커.
     nav_logo, nav_login = st.columns([6, 1], vertical_alignment="center")
     with nav_logo:
@@ -1930,7 +1930,7 @@ def _render_landing():
             '<span style="font-size:22px; font-weight:800; color:#176F68; letter-spacing:-0.02em;">MetriX</span>'
             '<span style="font-size:18px; font-weight:800; color:#176F68;">PrePanel</span>'
             '<span style="font-size:14px;">'
-            '<a href="?page=product" style="color:#5A6E6B; text-decoration:none; margin-right:18px;">모델 대표성</a>'
+            '<a href="?page=product" style="color:#5A6E6B; text-decoration:none; margin-right:18px;">대표성</a>'
             '<a href="#pp-how" style="color:#5A6E6B; text-decoration:none; margin-right:18px;">기능</a>'
             '<a href="#pp-pricing" style="color:#5A6E6B; text-decoration:none; margin-right:18px;">요금제</a>'
             '<a href="#pp-contact" style="color:#5A6E6B; text-decoration:none;">문의</a>'
@@ -2395,7 +2395,7 @@ def ai_settings_dialog():
 def _render_header():
     """상단 헤더 (Qualtrics 카피) — 로고 + 더보기 팝오버 + 저장 + 도움말 + 내 계정.
 
-    더보기 메뉴는 3개만 둔다: 모델 대표성 + 프로젝트 관리·업데이트 기록
+    더보기 메뉴는 3개만 둔다: 대표성 + 프로젝트 관리·업데이트 기록
     (별도 페이지로 이동). 단계 이동은 스테퍼가 유일한 수단이다 (A안).
     내 계정: AI 설정 다이얼로그 + 로그아웃 + 액세스 코드 확인 표시.
     알림 종·전환기는 해당 기능이 없어 넣지 않는다.
@@ -2465,7 +2465,7 @@ def _render_header():
             use_container_width=True,
         ):
             # 단계 이동 항목은 두지 않는다 — 단계 이동은 스테퍼가 유일한 수단이다 (A안).
-            if st.button("모델 대표성", key="btn_mainmenu_product", use_container_width=True):
+            if st.button("대표성", key="btn_mainmenu_product", use_container_width=True):
                 st.session_state["show_product"] = True
                 st.query_params["page"] = "product"
                 st.rerun()
