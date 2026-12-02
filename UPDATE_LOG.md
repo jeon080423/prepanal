@@ -4,6 +4,13 @@
 
 ## 2026-12-02
 
+- **대표성 메뉴 이동을 숨김 트리거 버튼으로 배선 — sandbox iframe에서 앵커 이동 불가 (2026-12-02, 이슈 #86·#88 후속)**
+  - 실측 결론: Streamlit 앱이 sandbox iframe에서 돌아 마크다운 앵커의 `?section=`·`?page=` 이동이 **실행되지 않는다**(클릭해도 주소·화면 무변화). 부모 프레임 이동을 JS로 시도해도 sandbox가 막는다. 해시 `#`만 같은 문서 이동이라 동작한다.
+  - `app.py`: 보이는 상단 메뉴(HTML 링크)는 그대로 두고, **화면 밖 1px 숨김 Streamlit 버튼**(`_nav_triggers`, `NAV_TRIGGER_KEYS` = product + 섹션 3개)을 상단 네비에 둔다. `_bind_landing_section_links()`가 부모 문서의 `a[data-pp-section]`·`a[data-pp-page]` 클릭을 잡아 해당 숨김 버튼을 대신 누른다(Streamlit 이벤트 → rerun → 정상 상태 전환).
+  - 트리거는 세션 상태를 바꾸고 `st.query_params.clear()`로 주소에 남은 `?page=`·`?section=`이 이동을 덮지 않게 한 뒤 rerun. 섹션 이동은 `st.session_state["landing_scroll_target"]`로 랜딩에 전달되고, 랜딩 끝 `_scroll_to_landing_section`이 스크롤한다(`?section=` 주소 진입도 같은 함수가 처리).
+  - 테스트: `tests/test_site_nav_sections.py` 18건으로 갱신(표식 2종·네비 안 호출·트리거 키 집합). 전체 **1111 passed, 1 failed**(base와 동일한 `test_nemotron`).
+  - 미검증: 라이브 클릭 확인.
+
 - **대표성 페이지 섹션 링크 기 클릭 바인딩 — iframe에서 쿼리 이동이 실행되지 않는 문제 (2026-12-02, 이슈 #88, 브랜치 `pickle/88`)** — #86(PR #87) 후속
   - 배경: 라이브 실측에서 대표성 페이지의 '기능'(\`?section=pp-how\`)이 **클릭해도 주소·화면 무변화**였다. 같은 증상이 \`?page=product\` 링크에서도 나온다 — Streamlit 앱이 sandbox iframe 안에서 돌아 마크다운 앵커의 **쿼리 이동이 실행되지 않는다**(해시 \`#\` 이동은 같은 문서라 정상). 반면 \`?section=pp-how\`로 직접 진입하면 랜딩이 열리고 본문 끝 컴포넌트가 해당 구역으로 스크롤하는 것까지 확인했다.
   - \`app.py\`: 상단 메뉴 앵커(대표성 페이지일 때)에 \`data-pp-section\` 표식을 달고, \`_bind_landing_section_links()\`가 컴포넌트 스크립트로 \`a[data-pp-section]\`의 클릭을 잡아(\`preventDefault\`) 부모 앱 프레임을 \`?section=<id>\`로 이동시킨다. 랜딩의 \`#hash\` 링크에는 표식을 달지 않는다(브라우저가 처리).
