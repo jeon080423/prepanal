@@ -21,6 +21,7 @@ import streamlit.components.v1 as components
 
 from config import (AGE_BANDS, APP_TITLE, DEFAULT_PERSONA, DISCLAIMER,
                     MAX_RESPONDENTS, METHODOLOGY_NOTE, NEMOTRON_ALL_FACETS,
+                    YOUTH_PROMPT_STANDARD_LABEL,
                     NEMOTRON_ATTRIBUTION,
                     NEMOTRON_EXTRACT_RELEASE_DATE, NEMOTRON_EXTRACT_SIZE,
                     NEMOTRON_EXTRACT_VERSION, NEMOTRON_FACETS,
@@ -3656,10 +3657,19 @@ def step4():
     if _variant_warning:
         st.warning(_variant_warning)
     if _youth_variant != "off":
-        st.caption(
-            "청소년 프롬프트 변형: "
-            f"{_youth_variant} · {YOUTH_PROMPT_VARIANTS.get(_youth_variant, '')}"
-            + (" (표준)" if _variant_is_default else " (실험 — A/B 실행 전용)"))
+        if _variant_is_default:
+            # 기본 경로는 확정된 표준으로 안내한다 (이슈 #95) — 조 이름(SA)과
+            # 실험 라벨은 쿼리로 조를 고른 실행에서만 보인다.
+            st.caption(
+                f"청소년 표준 보정: {YOUTH_PROMPT_STANDARD_LABEL} — "
+                "검증된 기본 경로로 생성합니다."
+            )
+        else:
+            st.caption(
+                "청소년 프롬프트 변형: "
+                f"{_youth_variant} · {YOUTH_PROMPT_VARIANTS.get(_youth_variant, '')}"
+                " (실험 — A/B 실행 전용)"
+            )
 
     n = st.number_input(
         f"생성할 응답자 수 (최대 {MAX_RESPONDENTS}명)",

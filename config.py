@@ -430,6 +430,11 @@ YOUTH_PROMPT_VARIANT_DEFAULT = "off"
 
 YOUTH_PROMPT_VARIANT_YOUTH_DEFAULT = "SA"
 
+# 청소년 모드 4단계 화면에 쓰는 표준 경로 이름 (이슈 #95). 검증이 끝난 기본
+# 경로는 실험 조 이름(SA) 대신 이 문구로 안내하고, 쿼리로 조를 고른 실행만
+# 실험으로 표시한다.
+YOUTH_PROMPT_STANDARD_LABEL = "학년별 하루 장면 2단계"
+
 
 # 페르소나 출처 선택지 (기본값: Nemotron 실측분포)
 
