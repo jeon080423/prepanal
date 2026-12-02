@@ -819,6 +819,8 @@ def _render_product_page():
         st.session_state["show_benchmark"] = True
         st.query_params.clear()
         st.rerun()
+    # '기능·요금제·문의' 클릭을 잡아 랜딩 구역으로 이동 (#86).
+    _bind_landing_section_links()
     st.divider()
     # 모델 상세 설명 (이론적 배경 본문 재사용)
     _render_theory_content()
@@ -1943,14 +1945,18 @@ def _render_site_nav(active_page: str = "landing"):
     """
     on_product = active_page == "product"
 
-    def _nav_item(label: str, href: str, active: bool = False, last: bool = False) -> str:
+    def _nav_item(label: str, href: str, active: bool = False, last: bool = False,
+                  section: str | None = None) -> str:
         style = (
             f"color:{'#176F68' if active else '#5A6E6B'};"
             f" font-weight:{'700' if active else '400'}; text-decoration:none;"
             + ("" if last else " margin-right:18px;")
         )
         tag = "span" if active else "a"
-        attr = "" if active else f' href="{href}"'
+        # data-pp-section — 대표성 페이지에서 클릭을 컴포넌트가 잡아 랜딩 구역으로
+        # 이동시키는 표식(#86). 랜딩의 `#hash` 링크는 표식 없이 브라우저가 처리한다.
+        data = f' data-pp-section="{section}"' if section else ""
+        attr = "" if active else f' href="{href}"{data}'
         return f'<{tag}{attr} style="{style}">{label}</{tag}>'
 
     nav_logo, nav_login = st.columns([6, 1], vertical_alignment="center")
@@ -1961,9 +1967,12 @@ def _render_site_nav(active_page: str = "landing"):
             '<span style="font-size:18px; font-weight:800; color:#176F68;">PrePanel</span>'
             '<span style="font-size:14px;">'
             + _nav_item("대표성", "?page=product", active=on_product)
-            + _nav_item("기능", _nav_section_href("pp-how", on_product))
-            + _nav_item("요금제", _nav_section_href("pp-pricing", on_product))
-            + _nav_item("문의", _nav_section_href("pp-contact", on_product), last=True)
+            + _nav_item("기능", _nav_section_href("pp-how", on_product),
+                        section="pp-how" if on_product else None)
+            + _nav_item("요금제", _nav_section_href("pp-pricing", on_product),
+                        section="pp-pricing" if on_product else None)
+            + _nav_item("문의", _nav_section_href("pp-contact", on_product), last=True,
+                        section="pp-contact" if on_product else None)
             + "</span>"
             "</div>",
             unsafe_allow_html=True,
@@ -1982,6 +1991,36 @@ def _render_site_nav(active_page: str = "landing"):
                 st.rerun()
         elif st.button("로그인", key=f"site_nav_login_{active_page}", use_container_width=True):
             _enter_app()
+
+
+def _bind_landing_section_links() -> None:
+    """대표성 페이지의 '기능·요금제·문의' 클릭을 랜딩 구역 이동으로 잇는다 (#86).
+
+    Streamlit 앱은 iframe 안에서 도는데, 마크다운으로 그린 앵커의 `?section=`
+    이동은 이 환경에서 실행되지 않는다(실측: 클릭해도 주소·화면 무변화 —
+    `?page=product` 링크도 같다). 그래서 링크에 `data-pp-section` 표식을 달고,
+    컴포넌트에서 클릭을 잡아 부모 앱 프레임을 `?section=` 주소로 직접 옮긴다.
+    랜딩 안의 `#hash` 링크는 브라우저가 같은 문서에서 처리하므로 배선하지 않는다.
+    """
+    components.html(
+        "<script>\n"
+        "(function() {\n"
+        "  var doc = window.parent.document;\n"
+        "  var links = doc.querySelectorAll('a[data-pp-section]');\n"
+        "  for (var i = 0; i < links.length; i++) {\n"
+        "    var a = links[i];\n"
+        "    if (a.dataset.ppBound) { continue; }\n"
+        "    a.dataset.ppBound = '1';\n"
+        "    a.addEventListener('click', function(ev) {\n"
+        "      ev.preventDefault();\n"
+        "      var id = this.getAttribute('data-pp-section');\n"
+        "      window.parent.location.href = '?section=' + encodeURIComponent(id);\n"
+        "    });\n"
+        "  }\n"
+        "})();\n"
+        "</script>",
+        height=0,
+    )
 
 
 def _scroll_to_landing_section(section_id: str | None) -> None:
@@ -2010,13 +2049,18 @@ def _scroll_to_landing_section(section_id: str | None) -> None:
         "      return;\n"
         "    }\n"
         "    el.scrollIntoView({behavior: 'smooth', block: 'start'});\n"
-        "    try {\n"
-        "      var u = new URL(window.parent.location.href);\n"
-        "      if (u.searchParams.has('section')) {\n"
-        "        u.searchParams.delete('section');\n"
-        "        window.parent.history.replaceState(null, '', u.pathname + u.search + u.hash);\n"
-        "      }\n"
-        "    } catch (e) {}\n"
+        "    // 주소에서 section을 지운다 — 앱 프레임과 주소창(최상위) 둘 다.\n"
+        "    function strip(win) {\n"
+        "      try {\n"
+        "        var u = new URL(win.location.href);\n"
+        "        if (u.searchParams.has('section')) {\n"
+        "          u.searchParams.delete('section');\n"
+        "          win.history.replaceState(null, '', u.pathname + u.search + u.hash);\n"
+        "        }\n"
+        "      } catch (e) {}\n"
+        "    }\n"
+        "    strip(window.parent);\n"
+        "    strip(window.top);\n"
         "  }\n"
         "  setTimeout(go, 60);\n"
         "})();\n"

@@ -4,6 +4,13 @@
 
 ## 2026-12-02
 
+- **대표성 페이지 섹션 링크 기 클릭 바인딩 — iframe에서 쿼리 이동이 실행되지 않는 문제 (2026-12-02, 이슈 #88, 브랜치 `pickle/88`)** — #86(PR #87) 후속
+  - 배경: 라이브 실측에서 대표성 페이지의 '기능'(\`?section=pp-how\`)이 **클릭해도 주소·화면 무변화**였다. 같은 증상이 \`?page=product\` 링크에서도 나온다 — Streamlit 앱이 sandbox iframe 안에서 돌아 마크다운 앵커의 **쿼리 이동이 실행되지 않는다**(해시 \`#\` 이동은 같은 문서라 정상). 반면 \`?section=pp-how\`로 직접 진입하면 랜딩이 열리고 본문 끝 컴포넌트가 해당 구역으로 스크롤하는 것까지 확인했다.
+  - \`app.py\`: 상단 메뉴 앵커(대표성 페이지일 때)에 \`data-pp-section\` 표식을 달고, \`_bind_landing_section_links()\`가 컴포넌트 스크립트로 \`a[data-pp-section]\`의 클릭을 잡아(\`preventDefault\`) 부모 앱 프레임을 \`?section=<id>\`로 이동시킨다. 랜딩의 \`#hash\` 링크에는 표식을 달지 않는다(브라우저가 처리).
+  - \`_scroll_to_landing_section()\`: 스크롤 뒤 \`section\` 제거를 앱 프레임과 최상위(주소창) 양쪽에 적용.
+  - 테스트: \`tests/test_site_nav_sections.py\`에 바인딩 표식·호출 위치(대표성 페이지 함수 안) 검사 1건 추가 → 17건. 전체 \`python3 -m pytest -q\` → **1110 passed, 1 failed**(base와 동일한 \`test_nemotron\`).
+  - 미검증: 라이브 클릭 확인(핫리로드).
+
 - **상단 메뉴 '기능·요금제·문의'가 랜딩 구역으로 이동 · 페이지 제목 '대표성' 통일 (2026-12-02, 이슈 #86, 브랜치 `pickle/86`)**
   - 배경: 대표성 페이지(`?page=product`)에서 '기능'을 누르면 링크가 `/#pp-how`로 나가는데, 앱이 다시 뜨면서 `?page=product` 상태가 남아 **대표성 페이지가 그대로 다시 그려져** 클릭이 먹지 않는 것처럼 보였다. 또 랜딩을 해시로 바로 열면(`/#pp-how`) Streamlit이 본문을 비동기로 그려 로드 직후 스크롤이 걸리지 않는다(실측: 해시가 있어도 히어로가 맨 위).
   - `app.py`: `_nav_section_href(section_id, on_product)` — 랜딩에서는 `#pp-how`, 대표성 페이지에서는 `?section=pp-how`. `_resolve_landing_section(raw)` — 아는 구역 3개만 인정(`LANDING_SECTIONS`), 모르는 값·빈 값은 무시.
