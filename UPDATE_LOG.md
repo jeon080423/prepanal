@@ -4,6 +4,16 @@
 
 ## 2026-12-02
 
+- **680호 Q1·Q2 주거 낙관 과소 보정 — 거시·주택시장 지표를 분포추출 프롬프트에 배선 (2026-12-02, 이슈 #99, 브랜치 `pickle/99`, 13차)**
+  - 진단: 680호 비정치 300명에서 Q1 집값 '오를 것이다' 38.7(11차)·36.7%(12차) vs 실제 53, Q2 임대료 48.3·44.7 vs 66. 연령·지역·결혼·관심도·이념 **모든 하위집단이 30~50%**로 개인 조건화가 아니라 전역 사전확률 문제. `_build_dist_prompt`에는 시장 정보가 없고 문항 프래그먼트도 중립 → 모델이 '지금 시장 국면' 없이 일반 사전확률을 투사.
+  - 저장소에 이미 있던 `core/macro_context.py`(4차 ④-A, 스냅샷 `data/macro_context/2026-10.json`·`2026-11.json` 커밋됨)를 **배선**했다 — 모듈 docstring이 '배선은 후속'으로 남겨 둔 부분.
+  - `core/strategies.build_dist_prompt`: 성인 모드 + `ctx.macro_result.block`이면 프롬프트 **맨 앞**에 사실 블록(지시문 아님). 청소년 모드 미적용, 블록 없으면 바이트 동일(성인 골든 테스트 유지).
+  - `core/services.generate_responses(..., macro_enabled=True, macro_survey_month=None)`: `macro_context.build(questions, survey_month=…)` 1회 → ctx, 체크포인트 지문 `macro_context_sha`(블록 있을 때만 — 비주거 체크포인트 재개 유지), `last_gen_meta['거시 맥락']`.
+  - `app.py` 4단계: '거시·주택시장 지표 참고' 체크박스(기본 ON) + '조사 기준월(YYYY-MM, 비우면 이번 달)' 입력 + 미리보기 캡션(`summarize_macro_context`). `PROJECT_STATE_KEYS`에 `macro_enabled`·`macro_survey_month` 추가(구 프로젝트는 None).
+  - 테스트: `tests/test_macro_context_wiring.py` 7건. 전체 `python3 -m pytest -q` → **1129 passed, 1 failed**(base와 동일한 `test_nemotron`).
+  - 판정선(측정 전 선언): 680호 300명 평균 MAE ≤4.5%p · Q1 '오를 것' ≥45% · Q2 ≥55% · 1순위 ≥4/5 · Q3~Q5 +2.0%p 이상 악화 없음 / 684호 300명 3/3 PASS 유지. 조사 기준월은 2026-10(11월 값 look-ahead 방지).
+  - 미검증: 라이브 두 회차(680·684) — 머지 후 Reboot 필요(코어 모듈 변경).
+
 - **결과 보고서 — 핵심 소견·교차분석 추가 (2026-12-02, 이슈 #97, 브랜치 `pickle/97`)**
   - 배경: 사용자가 2026-11-28에 요청한 결과 보고서의 구성 중 **교차분석·해석**이 빠져 있었다(현재는 기본 정보·진단 결과·개선 제안·문항별 빈도·방법론 안내).
   - `core/services.py`: `pick_crosstab_dimension`(연령대→성별→지역), `crosstab_by_dimension`(행 백분율, 보기 상한 5 + '기타', 공란은 '해당 없음'), `report_highlights`(가장 쏠린 문항·프로필 축 최대 격차·'모르겠다' 최다 문항·진단 건수 — 모두 데이터에서 계산한 값, 집단 n<5는 격차 계산에서 제외).

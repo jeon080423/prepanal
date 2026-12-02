@@ -105,6 +105,10 @@ class GenerationContext:
     batch_unmatched: list = field(default_factory=list)
     # 마지막 _call_with_retry 호출의 시도 횟수(1-based).
     last_call_attempts: int = 1
+    # 거시·주택시장 맥락 (4차 ④-A 배선, 13차) — services가 한 번 계산해
+    # 넣는다. 주거·자산 문항일 때만 block이 채워지고, 성인 모드의 분포추출
+    # 프롬프트 맨 앞에 사실 블록으로 붙는다(청소년 모드는 쓰지 않는다).
+    macro_result: dict | None = None
 
     def text_generate(self, prompt: str) -> str:
         fn = self.generate_fn or providers_mod.generate
@@ -452,6 +456,12 @@ def build_dist_prompt(ctx: GenerationContext,
     """
     prompt = _build_dist_prompt(choice_questions, persona_texts,
                                 anchor_conditional)
+    macro = getattr(ctx, "macro_result", None) or {}
+    macro_block = macro.get("block")
+    if macro_block and getattr(ctx, "respondent_mode", "adult") != "youth":
+        # 13차: 지표 사실 블록은 프롬프트 맨 앞에 둔다(지시문 아님 —
+        # 마지막 줄이 "특정 보기를 고르라는 지시가 아닙니다"로 끝난다).
+        prompt = f"{macro_block}\n\n{prompt}"
     if getattr(ctx, "respondent_mode", "adult") != "youth":
         return prompt
     block = youth_prompt_block(getattr(ctx, "youth_prompt_variant", "off"))

@@ -33,6 +33,8 @@ from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, IDEOLOGY_SOURCE,
 # 다른 PR의 같은 구역 import 삽입과 충돌하지 않게 한다.
 from .diagnostics import (format_execution_summary, format_political_block,
                           format_reserve_target)
+from .macro_context import build as build_macro_context
+from .macro_context import summarize_macro_context
 from .persona import (attach_political_axes, load_nemotron_extract,
                       sample_nemotron_personas, sample_persona,
                       sample_political_axes_pair, sample_political_interest)
@@ -538,6 +540,7 @@ def build_checkpoint_fingerprint(
     nemotron_facets=None,
     respondent_mode: str = "adult",
     youth_prompt_variant: str = "off",
+    macro_block: str | None = None,
 ) -> dict:
     """재개 가능 여부를 판정하는 생성 조건 지문.
 
@@ -596,6 +599,10 @@ def build_checkpoint_fingerprint(
         variant = normalize_youth_prompt_variant(youth_prompt_variant)
         if variant != "off":
             fp["youth_prompt_variant"] = variant
+    # 13차: 거시 맥락 블록도 프롬프트의 일부다 — 블록이 실제로 붙었을 때만
+    # 키를 넣어, 주거·자산 문항이 아닌 기존 체크포인트의 지문은 그대로 둔다.
+    if macro_block:
+        fp["macro_context_sha"] = _sha_short(str(macro_block))
     return fp
 
 
@@ -950,6 +957,8 @@ class GenerationService:
         nemotron_facets: tuple[str, ...] | list[str] | None = None,
         checkpoint: dict | None = None,
         checkpoint_cb=None,
+        macro_enabled: bool = True,
+        macro_survey_month: str | None = None,
     ) -> pd.DataFrame:
         """가상 응답 n건을 생성해 DataFrame으로 반환.
 
@@ -1020,6 +1029,14 @@ class GenerationService:
         # 조 이름(SA)이 이미 지문(`youth_prompt_variant`)에 들어가므로
         # build_checkpoint_fingerprint는 건드리지 않는다(A 체크포인트 재개 차단).
         youth_scene_mode = bool(is_youth and is_scene_variant(youth_prompt_variant))
+        # --- 거시·주택시장 맥락 (4차 ④-A 배선, 13차) ---
+        # 주거·자산 키워드가 2개 이상인 문항 묶음에서만 블록이 만들어진다.
+        # 청소년 모드는 쓰지 않는다(성인 프롬프트 전용).
+        macro_result = build_macro_context(
+            questions,
+            survey_month=macro_survey_month,
+            enabled=bool(macro_enabled) and not is_youth,
+        )
         # --- 배치 체크포인트: 지문 계산·검증 (워커 D) ---
         total_batches = (n + batch_size - 1) // batch_size if n > 0 else 0
         fingerprint = build_checkpoint_fingerprint(
@@ -1033,7 +1050,8 @@ class GenerationService:
             nemotron_region_level=nemotron_region_level,
             nemotron_facets=nemotron_facets,
             respondent_mode=respondent_mode,
-            youth_prompt_variant=youth_prompt_variant)
+            youth_prompt_variant=youth_prompt_variant,
+            macro_block=(macro_result or {}).get("block"))
         resume_from = 0
         checkpoint_rows: list[dict] = []
         branch_blanked: dict[str, int] = {}
@@ -1067,6 +1085,7 @@ class GenerationService:
             youth_scene_mode=youth_scene_mode,
             nemotron_facets=(tuple(nemotron_facets)
                              if nemotron_facets is not None else None),
+            macro_result=macro_result,
         )
 
         # 재개 캐시(이슈 #29): 체크포인트에 함께 실린 이번 실행의 LLM 응답을
@@ -1514,6 +1533,12 @@ class GenerationService:
         _rt_meta = self.last_estimation.get("유보 목표")
         if isinstance(_rt_meta, dict) and _rt_meta.get("적용"):
             self.last_gen_meta["유보 목표"] = format_reserve_target(_rt_meta)
+        # 13차: 거시·주택시장 맥락 블록 사용 여부 한 줄 (주거·자산 문항만).
+        _macro_meta = summarize_macro_context(macro_result)
+        if macro_result and (macro_result.get("block")
+                             or macro_result.get("reason") not in
+                             ("no_topic", "disabled")):
+            self.last_gen_meta["거시 맥락"] = _macro_meta
         # 10차: 유보 비율 정규화 결과 한 줄.
         _alloc_meta = self.last_estimation.get("유보 정규화")
         if isinstance(_alloc_meta, dict) and _alloc_meta:
