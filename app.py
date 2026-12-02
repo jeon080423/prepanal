@@ -4338,7 +4338,7 @@ def step5():
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             type="secondary",
         )
-        st.caption("진단 리포트 + 문항별 요약이 깔끔하게 정리됩니다.")
+        st.caption("진단 리포트 + 핵심 소견·문항별 요약·교차분석이 함께 정리됩니다.")
 
     st.divider()
     if st.button("← 이전: 가상 응답 생성", on_click=lambda: goto(4)):

@@ -1741,6 +1741,149 @@ def _improvement_rows(findings: list[dict]) -> list[dict]:
     return rows
 
 
+# 교차분석에 쓸 프로필 축 — 앞에 있는 것부터 쓴다 (있을 때만).
+CROSSTAB_DIMENSIONS = ("프로필_연령대", "프로필_성별", "프로필_지역")
+# 교차표에 넣을 보기 수 상한. 넘는 보기는 '기타'로 묶는다.
+CROSSTAB_MAX_OPTIONS = 5
+# '모르겠다'류 보기를 찾는 조각 — 유보 비중 소견에만 쓴다.
+_UNDECIDED_FRAGMENTS = ("모르겠", "유보", "해당 없음")
+
+
+def pick_crosstab_dimension(df: pd.DataFrame) -> str | None:
+    """교차분석에 쓸 프로필 축 하나를 고른다. 없으면 None."""
+    if df is None or df.empty:
+        return None
+    for col in CROSSTAB_DIMENSIONS:
+        if col in df.columns and df[col].notna().any():
+            return col
+    return None
+
+
+def crosstab_by_dimension(df: pd.DataFrame, qid: str, dimension: str,
+                          max_options: int = CROSSTAB_MAX_OPTIONS
+                          ) -> tuple[list[str], list[dict]]:
+    """문항 × 프로필 축 교차표 (행 백분율) — (보기 목록, 행 목록).
+
+    각 행은 ``{"구분": 값, "n": 건수, "비율": {보기: %}}`` 이고, 행 안의
+    비율 합은 100이다(공란·결측은 분모에서 빼지 않고 '해당 없음'으로 센다).
+    결측(NaN) 비율은 화면·보고서에서 '해당 없음' 하나로 합친다.
+    보기가 max_options를 넘으면 상위 보기만 남기고 나머지를 '기타'로 묶는다.
+    """
+    if df is None or df.empty or qid not in df.columns or dimension not in df.columns:
+        return [], []
+    frame = df[[dimension, qid]].copy()
+    frame[dimension] = frame[dimension].fillna("(미상)").astype(str)
+    answers = frame[qid].astype(object)
+    answers = answers.where(~answers.isna(), "")
+    answers = answers.astype(str).map(
+        lambda v: "해당 없음" if _is_blank_answer(v) else v)
+    frame["_answer"] = answers
+
+    counts = frame.groupby([dimension, "_answer"]).size().unstack(fill_value=0)
+    if counts.empty:
+        return [], []
+    totals = counts.sum(axis=1)
+    stacked = counts.div(totals, axis=0) * 100.0
+
+    order = counts.sum(axis=0).sort_values(ascending=False).index.tolist()
+    options = order[:max_options]
+    rest = order[max_options:]
+    rows = []
+    for label in totals.index:
+        share = {opt: float(stacked.loc[label, opt]) for opt in options}
+        if rest:
+            share["기타"] = float(stacked.loc[label, rest].sum())
+        rows.append({"구분": str(label), "n": int(totals.loc[label]),
+                     "비율": share})
+    return list(options) + (["기타"] if rest else []), rows
+
+
+def report_highlights(df: pd.DataFrame, questions: list[dict] | None,
+                      findings: list[dict] | None,
+                      dimension: str | None) -> list[str]:
+    """리포트 '핵심 소견' 문장 목록 — 데이터에서 계산한 값만 쓴다.
+
+    LLM을 부르지 않고, 임계값을 넘지 않은 문제를 만들어 내지 않는다.
+    계산할 수 없는 항목은 그 문장을 아예 넣지 않는다.
+    """
+    if df is None or df.empty:
+        return []
+    questions = [q for q in (questions or []) if isinstance(q, dict)]
+    out = [f"합성 응답 {len(df):,}건 · 문항 {len(questions)}개"
+           + (f" · 교차분석 축 {dimension.replace('프로필_', '')}"
+              if dimension else "")]
+
+    # 1) 가장 쏠린 문항 — 최다 보기 비중이 가장 큰 문항
+    top = None
+    for q in questions:
+        qid = q.get("id")
+        if not qid or qid not in df.columns:
+            continue
+        series = df[qid].astype(object).where(~df[qid].isna(), "").astype(str)
+        series = series[~series.map(_is_blank_answer)]
+        if series.empty:
+            continue
+        share = series.value_counts(normalize=True)
+        label = str(share.index[0])
+        value = float(share.iloc[0]) * 100.0
+        if top is None or value > top[2]:
+            top = (qid, label, value)
+    if top:
+        out.append(f"가장 쏠린 문항은 {top[0]} — '{top[1]}' {top[2]:.1f}%입니다.")
+
+    # 2) 프로필 축에 따라 가장 갈리는 문항 — 최다 보기 비중의 최대−최소
+    spread = None
+    if dimension:
+        for q in questions:
+            qid = q.get("id")
+            options, rows = crosstab_by_dimension(df, qid, dimension)
+            if not rows or not options:
+                continue
+            main = options[0]
+            values = [r["비율"].get(main, 0.0) for r in rows if r["n"] >= 5]
+            if len(values) < 2:
+                continue
+            gap = max(values) - min(values)
+            if spread is None or gap > spread[3]:
+                spread = (qid, main, (min(values), max(values)), gap)
+    if spread:
+        low, high = spread[2]
+        out.append(
+            f"{spread[0]} '{spread[1]}'은(는) "
+            f"{dimension.replace('프로필_', '')}별 {low:.1f}~{high:.1f}% "
+            f"(격차 {spread[3]:.1f}%p)로 가장 크게 갈립니다.")
+
+    # 3) '모르겠다'류 응답이 가장 많은 문항
+    undecided = None
+    for q in questions:
+        qid = q.get("id")
+        if not qid or qid not in df.columns:
+            continue
+        series = df[qid].astype(object).where(~df[qid].isna(), "").astype(str)
+        hit = series.map(
+            lambda v: any(frag in v for frag in _UNDECIDED_FRAGMENTS))
+        if not hit.any():
+            continue
+        value = float(hit.mean()) * 100.0
+        if undecided is None or value > undecided[1]:
+            undecided = (qid, value)
+    if undecided:
+        out.append(f"'모르겠다·유보' 응답은 {undecided[0]}에서 "
+                   f"{undecided[1]:.1f}%로 가장 많습니다.")
+
+    # 4) 진단 findings 요약 (없으면 '없음'을 사실대로)
+    high = sum(1 for f in (findings or [])
+               if isinstance(f, dict) and f.get("심각도") == "높음")
+    mid = sum(1 for f in (findings or [])
+              if isinstance(f, dict) and f.get("심각도") not in ("높음",))
+    if findings:
+        out.append(f"진단에서 {len(findings)}건(높음 {high}건, 중간 {mid}건)이 "
+                   "보고되었습니다. 항목별 근거와 해결책은 아래 표에 있습니다.")
+    else:
+        out.append("진단에서 임계값을 넘은 문제는 보고되지 않았습니다.")
+    return out
+
+
 def _question_type_label(qtype: str) -> str:
     """문항 유형 코드를 표시용 라벨로 바꾼다 (미등록 유형은 코드 그대로)."""
     try:
@@ -1816,7 +1959,10 @@ class ExportService:
                       questions: list[dict] | None = None) -> bytes:
         """파일럿 진단 리포트를 Word(.docx)로 생성.
 
-        깔끔한 디자인: 제목, 메타 정보, 진단 결과 표, 방법론 안내 섹션.
+        구성: 제목·합성 표기 → 기본 정보 → **핵심 소견** → 진단 결과 →
+        개선 제안 → 문항별 응답 요약 → **교차분석**(프로필 축 1개) → 방법론 안내.
+        핵심 소견·교차분석은 규칙 기반(데이터 통계만)이다 — LLM을 부르지 않고
+        임계값을 넘지 않은 문제를 만들어 내지 않는다 (이슈 #97).
 
         """
         from docx import Document
@@ -1881,6 +2027,15 @@ class ExportService:
                 row = table.add_row().cells
                 row[0].text = str(k)
                 row[1].text = str(v)
+            doc.add_paragraph()
+
+        # 핵심 소견 (규칙 기반 — 데이터에서 계산한 값만) — 이슈 #97
+        _crosstab_dim = pick_crosstab_dimension(df) if df is not None else None
+        _highlights = report_highlights(df, questions, diagnostics, _crosstab_dim)
+        if _highlights:
+            doc.add_heading("핵심 소견", level=1)
+            for line in _highlights:
+                doc.add_paragraph(line, style="List Bullet")
             doc.add_paragraph()
 
         # 진단 결과
@@ -1991,6 +2146,40 @@ class ExportService:
                     row[1].text = str(cnt)
                     row[2].text = f"{cnt/len(df)*100:.1f}%"
                 doc.add_paragraph()
+
+        # 교차분석 — 프로필 축 하나 × 문항 (행 백분율). 이슈 #97.
+        if _crosstab_dim and df is not None and not df.empty and questions:
+            _answered = [q for q in questions
+                         if q.get("id") in df.columns]
+            if _answered:
+                doc.add_heading(
+                    f"교차분석 — {_crosstab_dim.replace('프로필_', '')}별 응답", level=1)
+                p = doc.add_paragraph()
+                run = p.add_run(
+                    "각 칸은 그 집단 안에서의 비율(%)입니다. 행의 합은 100이며, "
+                    "건수가 적은 집단은 해석에 주의해야 합니다.")
+                run.font.size = Pt(9)
+                for q in _answered:
+                    qid = q.get("id")
+                    options, rows = crosstab_by_dimension(df, qid, _crosstab_dim)
+                    if not rows:
+                        continue
+                    doc.add_heading(q.get("text", qid), level=2)
+                    table = doc.add_table(rows=1, cols=len(options) + 2)
+                    table.style = "Light Grid Accent 1"
+                    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+                    hdr = table.rows[0].cells
+                    hdr[0].text = _crosstab_dim.replace("프로필_", "")
+                    hdr[1].text = "n"
+                    for i, opt in enumerate(options):
+                        hdr[2 + i].text = opt
+                    for r in rows:
+                        row = table.add_row().cells
+                        row[0].text = r["구분"]
+                        row[1].text = str(r["n"])
+                        for i, opt in enumerate(options):
+                            row[2 + i].text = f"{r['비율'].get(opt, 0.0):.1f}%"
+                    doc.add_paragraph()
 
         # 방법론 안내
         doc.add_heading("방법론 안내", level=1)
