@@ -607,6 +607,52 @@ def format_cap_summary(summary: dict | None) -> str:
     return text
 
 
+def format_reserve_target(info: dict | None) -> str:
+    """문항별 유보 목표/실현 요약 → 5단계 표시용 한 줄 (표시 전용 순수 함수).
+
+    `core.reserve_target.combine_reserve_targets`의 info(서비스가 '실현'을
+    덧붙인 것)를 받는다. 목표와 실현을 나란히 두어, 목표가 의도대로
+    작동했는지 화면에서 바로 보게 한다.
+
+    예: "목표 5문항 · Q1 8.4/Q3 12.0/Q4 21.0 (%) · 실현 Q1 8.7/Q3 11.3 ·
+         별도 추출 2회 · 최대 불일치 2.0%p"
+    """
+    info = info or {}
+    if not info.get("적용"):
+        return f"유보 목표 미적용({info.get('사유') or '대상 없음'})"
+
+    def _pairs(key: str) -> str:
+        vals = info.get(key) or {}
+        if not isinstance(vals, dict) or not vals:
+            return ""
+        parts = []
+        for qid, val in vals.items():
+            try:
+                parts.append(f"{qid} {float(val):.1f}")
+            except (TypeError, ValueError):
+                continue
+        return "/".join(parts)
+
+    targets = _pairs("목표")
+    realized = _pairs("실현")
+    count = len(info.get("목표") or {})
+    text = f"목표 {count}문항"
+    if targets:
+        text += f" · {targets} (%)"
+    if realized:
+        text += f" · 실현 {realized} (%)"
+    calls = info.get("호출")
+    if calls:
+        text += f" · 별도 추출 {int(calls)}회"
+    spread = info.get("최대 불일치")
+    try:
+        if spread:
+            text += f" · 최대 불일치 {float(spread):.1f}%p"
+    except (TypeError, ValueError):
+        pass
+    return text
+
+
 # ---------------------------------------------------------------------------
 # 정치 블록 표 표시 (4차 ①-B) — 표시 전용 순수 함수
 #

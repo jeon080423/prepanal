@@ -3725,6 +3725,7 @@ def step5():
     # 진단 findings를 먼저 계산한다 — 최상단 KPI(진단 경고 건수)가 쓰므로
     # 미리보기보다 앞에서 한 번만 계산하고 아래에서 재사용한다.
     from core.diagnostics import (diagnose, format_cap_summary, format_political_block,
+                                  format_reserve_target,
                                   margin_detail_tables,
                                   reference_distribution_from_records)
     panel_ref = None
@@ -3856,6 +3857,21 @@ def step5():
             st.caption(
                 "유보 확률 상한이 걸린 평가 건수와 이동한 질량 합계"
                 "(계측만 — 생성 결과는 바꾸지 않는다)."
+            )
+        except (TypeError, ValueError):
+            pass
+
+    # 9차 문항별 유보 목표 표시: 목표(무페르소나 별도 추출)와 실현 유보
+    # 비중을 나란히 보여 준다. 값이 없으면(대상 문항 없음·추출 실패) 표시하지
+    # 않는다 — 그때는 상한이 기존 티어 고정값으로 동작한다.
+    _rt_summary = (store.get("gen_estimation") or {}).get("유보 목표")
+    if isinstance(_rt_summary, dict) and _rt_summary.get("적용"):
+        try:
+            st.metric("유보 목표", format_reserve_target(_rt_summary))
+            st.caption(
+                "문항별 유보 비중 목표(응답자 없이 별도 추정 2회, 문항마다 큰 값)"
+                "와 생성 결과의 실현 비중 — 상한의 수준은 목표가, 관심도 티어는 "
+                "모양만 담당합니다."
             )
         except (TypeError, ValueError):
             pass

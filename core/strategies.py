@@ -41,6 +41,10 @@ from .political_block import (BLOCK_MIN_RESPONDENTS, CELL_LABELS,
 from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
 from .reserve_cap import (NO_CAP, apply_reserve_cap, cap_for_level,
                           composite_cap_for_level, composite_labels)
+from .reserve_target import (RESERVE_TARGET_SAMPLES, build_reserve_target_prompt,
+                             cap_at_level, combine_reserve_targets,
+                             parse_reserve_targets, shape_caps,
+                             target_questions)
 from .youth_persona import youth_persona_to_text
 from .youth_prompt import (build_scene_prompt, scene_friction_plan,
                            validate_scenes, youth_prompt_block)
@@ -299,9 +303,56 @@ def _apply_party_balance(ctx: GenerationContext, q: dict, probs: dict,
     return out, info
 
 
+def estimate_reserve_targets(ctx: GenerationContext,
+                             questions: list[dict] | None
+                             ) -> tuple[dict, dict]:
+    """문항별 유보 목표를 무페르소나 별도 추출로 정한다 (9차).
+
+    앱의 정치 블록 '마진 별도 추출'(이슈 #66)과 같은 설계다 — 표·페르소나와
+    분리해 모집단 모수를 먼저 정하고, 그 목표를 개인 보정의 기준값으로 쓴다.
+    `RESERVE_TARGET_SAMPLES`회 독립 추정해 문항별로 **큰 값**을 쓴다(유보는
+    과소보다 과대가 안전 — `combine_reserve_targets` 참고).
+
+    실패해도 실행을 죽이지 않는다. 빈 목표를 돌려주면 호출부는 기존 티어
+    고정 상한으로 그대로 동작한다(동작 불변 폴백).
+
+    Returns:
+        (targets, info) — targets는 {qid: 비중}. info는 계측 dict.
+    """
+    info: dict = {"적용": False, "호출": 0, "오류": "",
+                  "목표": {}, "불일치": {}}
+    qs = target_questions(questions)
+    if not qs:
+        info["사유"] = "대상 문항 없음"
+        return {}, info
+    rows: list[dict] = []
+    for i in range(max(1, RESERVE_TARGET_SAMPLES)):
+        try:
+            prompt = build_reserve_target_prompt(qs, variant=i)
+            raw = cached_generate(ctx, prompt)
+            rows.append(parse_reserve_targets(raw, qs))
+            info["호출"] = int(info["호출"]) + 1
+        except Exception as e:      # 한 회차 실패는 나머지 회차로 메꾼다
+            info["오류"] = (str(e) or type(e).__name__)[:200]
+    if not rows:
+        info["사유"] = "별도 추출 전부 실패"
+        return {}, info
+    targets, combine = combine_reserve_targets(rows, qs)
+    info.update(combine)
+    info["적용"] = bool(targets)
+    if not targets:
+        info["사유"] = "유보 보기 질량을 읽지 못함"
+    return targets, info
+
+
+def _target_caps(target: float) -> dict[str, float]:
+    """목표 비중 → 수준별 상한. 가벼운 계산이라 캐시 없이 매번 만든다."""
+    return shape_caps(target)
+
+
 def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
                               probs: dict, level: str | None):
-    """응답자별 유보 상한 배선 (C3 + 4차 ②).
+    """응답자별 유보 상한 배선 (C3 + 4차 ② + 9차).
 
     두 상한을 한 번에 적용한다(질량 보존·로그 1건):
       - **순수 유보**: 관심도 "낮음"만 (C3 현행). 다른 수준은 순수 유보 상한 없음.
@@ -313,6 +364,13 @@ def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
         호출부에 (probs, None)을 돌리고 로그도 남기지 않는다(예전에는 호출만
         하고 `only_nonopinion_substantive`로 거절돼, 그 로그가 "상한이 무당을
         눌렀다"로 오독됐다). 역할 판정은 party_balance.is_party_question.
+
+    **9차 — 문항 목표가 있으면 상한의 수준을 목표가 정한다.** 티어 고정값은
+    문항과 무관한 하나의 가정이라, 모델이 특정 문항의 유보를 크게 추정하면
+    그대로 통과한다. 목표가 있으면 그 문항의 상한을
+    `목표 × 관심도 모양값(가중평균 1로 정규화)`으로 바꾼다 — 수준은 목표가,
+    모양은 기존 티어 구조가 담당한다. 순수 유보도 **전 관심도**에 건다
+    (목표가 문항 수준으로 정해졌으므로 '낮음'만 누를 이유가 없다).
 
     상한 대상(순수·복합)이 없는 문항·수준은 (probs, None)을 반환하고 로그도
     남기지 않는다 — 기존 배선 계약(낮음만 로그)을 유지하기 위함이다.
@@ -331,6 +389,20 @@ def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
         # "유보 상한이 무당을 눌렀다"로 오독됐다(6차·7차 기록). 동작은 같고
         # 계측만 정직해진다.
         return probs, None
+    targets = getattr(ctx, "reserve_targets", None) or {}
+    target = targets.get(str(q.get("id"))) if targets else None
+    if target:
+        # 9차: 문항 목표 기반 상한 — 목표·모양값·로그가 모두 이 경로를 탄다.
+        caps = _target_caps(float(target))
+        cap = cap_at_level(level, caps)
+        capped, info = apply_reserve_cap(
+            probs, options, cap,
+            composite_cap=(cap if composite_labels(options) else None))
+        log = getattr(ctx, "cap_log", None)
+        if log is None:
+            log = ctx.cap_log = []
+        log.append(info)
+        return capped, info
     pure_cap = cap_for_level("낮음") if level == "낮음" else NO_CAP
     composite_cap = None
     if composite_labels(options):
