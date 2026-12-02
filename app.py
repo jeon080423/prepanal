@@ -684,7 +684,7 @@ def _render_product_page():
     st.markdown(
         '<div style="padding: 0.4rem 0 0.2rem 0;">'
         '<div style="font-size:2rem; font-weight:800; line-height:1.3; letter-spacing:-0.02em; color:#17242C;">'
-        "PrePanel 모델 대표성</div>"
+        "대표성</div>"
         '<div style="font-size:1.02rem; line-height:1.65; color:#5A6E6B; margin-top:0.6rem;">'
         "모델과 대표성 — 합성응답자가 어떻게 만들어지고, 얼마나 모집단을 닮았는지</div>"
         "</div>",
@@ -834,7 +834,7 @@ def _render_benchmark_page():
     # 상단: 뒤로(모델 대표성으로) + 앱으로/로그인 — 양쪽 버튼을 같은 너비·같은 높이로 맞춤
     c_back, c_spacer, c_go = st.columns([1, 4, 1], vertical_alignment="center")
     with c_back:
-        if st.button("← 모델 대표성", key="btn_benchmark_back_product", use_container_width=True):
+        if st.button("← 대표성", key="btn_benchmark_back_product", use_container_width=True):
             st.session_state["show_benchmark"] = False
             st.session_state["show_product"] = True
             st.query_params.clear()
@@ -1898,6 +1898,35 @@ def _report_mockup_html():
     )
 
 
+# 랜딩의 섹션 앵커 id — 상단 메뉴 '기능·요금제·문의'가 가리키는 구역 (#86).
+LANDING_SECTIONS = ("pp-how", "pp-pricing", "pp-contact")
+
+
+def _nav_section_href(section_id: str, on_product: bool) -> str:
+    """상단 메뉴의 랜딩 섹션 링크 (#86).
+
+    랜딩 안에서는 문서 내 앵커(``#pp-how``)로 바로 스크롤한다(실측 확인).
+    대표성 페이지에서는 앵커 대상이 없어 같은 문서 이동이 되지 않으므로,
+    앱을 랜딩으로 다시 띄우는 ``?section=`` 링크를 쓴다. 진입 뒤 스크롤은
+    `_scroll_to_landing_section`이 맡는다.
+    """
+    if on_product:
+        return f"?section={section_id}"
+    return f"#{section_id}"
+
+
+def _resolve_landing_section(raw) -> str | None:
+    """`?section=` 값 → 랜딩 섹션 id. 목록 밖 값·빈 값은 무시한다 (#86).
+
+    오타나 옛 링크로 엉뚱한 페이지가 열리지 않게, 아는 구역일 때만 인정한다.
+    리스트로 오는 경우(같은 파라미터 중복)는 첫 값만 본다.
+    """
+    if isinstance(raw, (list, tuple)):
+        raw = raw[0] if raw else None
+    value = str(raw or "").strip()
+    return value if value in LANDING_SECTIONS else None
+
+
 def _render_site_nav(active_page: str = "landing"):
     """랜딩·대표성 페이지가 함께 쓰는 상단 네비게이션 (로고 + 메뉴 + 로그인/내 계정).
 
@@ -1908,12 +1937,11 @@ def _render_site_nav(active_page: str = "landing"):
     active_page: 현재 페이지 이름('landing' 또는 'product'). 해당 메뉴 항목을
     딥틸(#176F68)·굵게로 활성 표시하고, 그 항목은 자기 자신으로 가는 링크 대신
     같은 서체의 <span>으로 그려 불필요한 새로고침을 만들지 않는다.
-    기능·요금제·문의는 랜딩 안의 섹션 앵커라 대표성 페이지에서는 랜딩('/')으로
-    돌아가 그 구역을 가리킨다.
+    기능·요금제·문의는 랜딩 안의 섹션 구역을 가리킨다 — 랜딩에서는 문서 내
+    앵커로 바로 스크롤하고, 대표성 페이지에서는 `?section=`으로 랜딩을 띄운 뒤
+    그 구역으로 스크롤한다(#86).
     """
     on_product = active_page == "product"
-    # 섹션 앵커는 랜딩 문서에만 있으므로 대표성 페이지에서는 랜딩 경로를 앞에 붙인다.
-    _anchor = "/" if on_product else ""
 
     def _nav_item(label: str, href: str, active: bool = False, last: bool = False) -> str:
         style = (
@@ -1933,9 +1961,9 @@ def _render_site_nav(active_page: str = "landing"):
             '<span style="font-size:18px; font-weight:800; color:#176F68;">PrePanel</span>'
             '<span style="font-size:14px;">'
             + _nav_item("대표성", "?page=product", active=on_product)
-            + _nav_item("기능", f"{_anchor}#pp-how")
-            + _nav_item("요금제", f"{_anchor}#pp-pricing")
-            + _nav_item("문의", f"{_anchor}#pp-contact", last=True)
+            + _nav_item("기능", _nav_section_href("pp-how", on_product))
+            + _nav_item("요금제", _nav_section_href("pp-pricing", on_product))
+            + _nav_item("문의", _nav_section_href("pp-contact", on_product), last=True)
             + "</span>"
             "</div>",
             unsafe_allow_html=True,
@@ -1954,6 +1982,47 @@ def _render_site_nav(active_page: str = "landing"):
                 st.rerun()
         elif st.button("로그인", key=f"site_nav_login_{active_page}", use_container_width=True):
             _enter_app()
+
+
+def _scroll_to_landing_section(section_id: str | None) -> None:
+    """`?section=`으로 들어온 랜딩 요청을 그 구역으로 스크롤한다 (#86).
+
+    Streamlit은 본문을 비동기로 그리므로 URL 해시만으로는 로드 직후 스크롤이
+    걸리지 않는다(실측: `/#pp-how`로 열어도 히어로가 맨 위). 이 함수는 랜딩
+    본문이 다 그려진 뒤(본문 끝에서 호출) 컴포넌트 iframe에서 부모 문서의
+    요소를 찾아 `scrollIntoView`를 부른다. 요소가 아직 없으면 잠깐 재시도한다.
+
+    스크롤한 뒤 주소에서 `section`을 지운다 — 남겨 두면 새로고침·재실행마다
+    다시 그 구역으로 튀어 사용자가 위로 올라갈 수 없다.
+    """
+    if not section_id:
+        return
+    components.html(
+        "<script>\n"
+        "(function() {\n"
+        f"  var id = {section_id!r};\n"
+        "  var doc = window.parent.document;\n"
+        "  var tries = 0;\n"
+        "  function go() {\n"
+        "    var el = doc.getElementById(id);\n"
+        "    if (!el) {\n"
+        "      if (tries++ < 20) { setTimeout(go, 150); }\n"
+        "      return;\n"
+        "    }\n"
+        "    el.scrollIntoView({behavior: 'smooth', block: 'start'});\n"
+        "    try {\n"
+        "      var u = new URL(window.parent.location.href);\n"
+        "      if (u.searchParams.has('section')) {\n"
+        "        u.searchParams.delete('section');\n"
+        "        window.parent.history.replaceState(null, '', u.pathname + u.search + u.hash);\n"
+        "      }\n"
+        "    } catch (e) {}\n"
+        "  }\n"
+        "  setTimeout(go, 60);\n"
+        "})();\n"
+        "</script>",
+        height=0,
+    )
 
 
 def _render_landing():
@@ -2289,6 +2358,8 @@ def _render_landing():
             use_container_width=True,
         ):
             _enter_app()
+    # 대표성 페이지의 '기능·요금제·문의'로 들어온 경우 그 구역으로 스크롤 (#86).
+    _scroll_to_landing_section(_resolve_landing_section(st.query_params.get("section")))
     st.divider()
     st.caption("© 2026 MetriX · 페르소나: Nemotron-Personas-Korea (NVIDIA, CC BY 4.0)")
     st.caption(
@@ -4231,8 +4302,17 @@ page_titles = {
     5: ("5. 결과·진단", ""),
 }
 
+# 섹션 앵커 진입 (?section=pp-how|pp-pricing|pp-contact) — 대표성 페이지의
+# '기능·요금제·문의'가 랜딩의 그 구역을 열게 한다 (#86). 랜딩 구역이므로
+# 대표성·벤치마크 상태를 끄고 랜딩을 그린다.
+_landing_section = _resolve_landing_section(st.query_params.get("section"))
+if _landing_section:
+    st.session_state["show_product"] = False
+    st.session_state["show_benchmark"] = False
+    st.session_state["show_landing"] = True
+
 # 쿼리파라미터 ?page=product 와 show_product 세션 상태를 동기화
-if st.query_params.get("page") == "product":
+if st.query_params.get("page") == "product" and not _landing_section:
     st.session_state["show_product"] = True
 if st.session_state.get("show_product", False):
     _render_product_page()
