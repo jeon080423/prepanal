@@ -30,11 +30,9 @@ from core.reserve_target import (
     RESERVE_TARGET_MAX,
     RESERVE_TARGET_MIN,
     build_reserve_target_prompt,
-    cap_at_level,
     combine_reserve_targets,
     parse_reserve_targets,
     realized_reserve_shares,
-    shape_caps,
     target_options,
     target_questions,
 )
@@ -167,32 +165,6 @@ class TestCombine:
 
 
 # ---------------------------------------------------------------------------
-# ④ 모양값
-# ---------------------------------------------------------------------------
-class TestShapeCaps:
-    def test_weighted_mean_equals_target(self):
-        target = 0.18
-        caps = shape_caps(target)
-        weights = rt.interest_weights()
-        mean = sum(weights.get(level, 0.0) * cap for level, cap in caps.items())
-        assert mean == pytest.approx(target, abs=1e-9)
-
-    def test_low_interest_gets_highest_cap(self):
-        caps = shape_caps(0.18)
-        assert caps["낮음"] > caps["보통"] > caps["높음"]
-
-    def test_custom_interest_distribution(self):
-        caps = shape_caps(0.18, interest_dist={"낮음": 100.0, "보통": 0.0,
-                                               "높음": 0.0})
-        assert caps["낮음"] == pytest.approx(0.18)
-
-    def test_cap_at_level_known_and_unknown(self):
-        caps = shape_caps(0.20)
-        assert cap_at_level("낮음", caps) == pytest.approx(caps["낮음"])
-        assert cap_at_level("모름", caps) == pytest.approx(0.20, abs=0.02)
-
-
-# ---------------------------------------------------------------------------
 # ⑤ 배선
 # ---------------------------------------------------------------------------
 def _ctx(targets: dict | None = None) -> GenerationContext:
@@ -212,15 +184,14 @@ def _probs(options: list[str], reserve: float) -> dict[str, float]:
 
 
 class TestWiring:
-    def test_target_caps_every_interest_level(self):
-        ctx = _ctx({"Q3": 0.24})
-        probs = _probs(Q_MIXED_OPTIONS, 0.8)   # 상한 전 원 유보가 매우 높다
-        for level in ("낮음", "보통", "높음"):
-            capped, info = _apply_cap_for_respondent(
-                ctx, Q_MIXED, dict(probs), level)
-            assert info["capped"] is True
-            assert info["reserve_share_after"] <= info["cap"] + 1e-9
-            assert sum(capped.values()) == pytest.approx(sum(probs.values()))
+    def test_target_does_not_change_cap_path(self):
+        """10차: 목표는 확률 상한에 쓰지 않는다(집계 배분이 담당한다)."""
+        probs = _probs(Q_MIXED_OPTIONS, 0.8)
+        no_target = _apply_cap_for_respondent(_ctx({}), Q_MIXED,
+                                             dict(probs), "보통")
+        with_target = _apply_cap_for_respondent(_ctx({"Q3": 0.24}), Q_MIXED,
+                                                dict(probs), "보통")
+        assert no_target[1] is None and with_target[1] is None
 
     def test_without_target_only_low_is_capped(self):
         ctx = _ctx({})
@@ -239,13 +210,12 @@ class TestWiring:
         _capped, info = _apply_cap_for_respondent(ctx, Q_PARTY, probs, "낮음")
         assert info is None
 
-    def test_target_raises_level_beyond_old_tier(self):
-        # 목표가 크면 옛 티어(낮음 0.20)보다 높은 상한이 걸린다 — Q4류
-        # (유보가 실제로 큰 문항)를 눌러 망치지 않기 위한 성질.
+    def test_low_cap_is_structural_tier_not_target(self):
+        # 목표가 커도 확률 상한은 티어 고정값(낮음 0.20)을 그대로 쓴다.
         ctx = _ctx({"Q3": 0.40})
         probs = _probs(Q_MIXED_OPTIONS, 0.6)
         _capped, info = _apply_cap_for_respondent(ctx, Q_MIXED, probs, "낮음")
-        assert info["cap"] > 0.20
+        assert info["cap"] == pytest.approx(0.20)
 
 
 Q3_OPTIONS = Q_MIXED_OPTIONS

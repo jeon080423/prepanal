@@ -23,9 +23,9 @@
 
 1. **수준(level)**: 문항별 목표 비중. 상한이 모든 응답자에게 걸릴 때 모집단
    유보 비중의 기대값이 이 값이 된다.
-2. **모양(shape)**: 관심도 티어별 상대 배율(저관여일수록 유보↑). 배율은
-   관심도 주변분포(`config.POLITICAL_INTEREST_DIST`)로 정규화해서 가중평균이
-   1이 되게 만든다. 그래서 수준은 목표가, 모양은 기존 구조 가정이 담당한다.
+이 목표를 **어떻게 적용하는가**는 이 모듈의 일이 아니다. 9차는 응답자별 확률
+상한의 수준으로 썼고(부작용 확인 — `docs`/run-log), 10차는 생성 후 집계 단계의
+유보 비율 정규화(`core/reserve_alloc.py`)에 쓴다.
 
 ## 원칙
 
@@ -327,61 +327,6 @@ def combine_reserve_targets(rows: list[dict], questions: list[dict],
         "최대 불일치": (max(spread.values()) if spread else 0.0),
     }
     return targets, info
-
-
-# ---------------------------------------------------------------------------
-# 티어 모양 → 상한
-# ---------------------------------------------------------------------------
-def interest_weights(interest_dist: dict | None = None) -> dict[str, float]:
-    """관심도 주변분포(정규화). 없으면 config의 3수준 분포를 쓴다."""
-    if interest_dist is None:
-        from config import POLITICAL_INTEREST_DIST as interest_dist
-    dist = {str(k): float(v) for k, v in (interest_dist or {}).items()}
-    total = sum(max(0.0, v) for v in dist.values())
-    if total <= 0:
-        return {}
-    return {k: max(0.0, v) / total for k, v in dist.items()}
-
-
-def shape_caps(target: float, interest_dist: dict | None = None,
-               shape: dict[str, float] | None = None) -> dict[str, float]:
-    """문항 목표(비중) → 관심도 수준별 상한.
-
-    배율을 관심도 주변분포로 정규화해 **가중평균이 정확히 target**이 되게
-    한다. 즉 상한이 모든 응답자에게 걸리는 경우 모집단 유보 비중의 기대값이
-    목표와 같아진다.
-
-    모양은 저관여일수록 큰 값(LEVEL_SHAPE)이다. 상한이 이미 유보 질량을
-    누르고 있으므로 배율이 1보다 크면 그 수준은 상한이 덜 걸리는 쪽으로,
-    작으면 더 걸리는 쪽으로 움직인다.
-    """
-    shape = dict(shape or LEVEL_SHAPE)
-    weights = interest_weights(interest_dist)
-    norm = sum(weights.get(level, 0.0) * float(shape.get(level,
-                                                          DEFAULT_LEVEL_SHAPE))
-               for level in shape)
-    if norm <= 0:
-        norm = 1.0
-    caps: dict[str, float] = {}
-    for level, mult in shape.items():
-        cap = float(target) * float(mult) / norm
-        caps[level] = min(1.0, max(0.0, cap))
-    return caps
-
-
-def cap_at_level(level: str | None, caps: dict[str, float],
-                 fallback: float | None = None) -> float:
-    """수준별 상한 조회. 모르는 수준이면 가중평균(없으면 fallback)."""
-    if level is not None and str(level) in caps:
-        return float(caps[str(level)])
-    if fallback is not None:
-        return float(fallback)
-    weights = interest_weights()
-    num = sum(weights.get(k, 0.0) * v for k, v in caps.items())
-    den = sum(weights.get(k, 0.0) for k in caps)
-    if den > 0:
-        return num / den
-    return sum(caps.values()) / len(caps) if caps else 0.0
 
 
 # ---------------------------------------------------------------------------

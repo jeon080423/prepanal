@@ -42,8 +42,7 @@ from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
 from .reserve_cap import (NO_CAP, apply_reserve_cap, cap_for_level,
                           composite_cap_for_level, composite_labels)
 from .reserve_target import (RESERVE_TARGET_SAMPLES, build_reserve_target_prompt,
-                             cap_at_level, combine_reserve_targets,
-                             parse_reserve_targets, shape_caps,
+                             combine_reserve_targets, parse_reserve_targets,
                              target_questions)
 from .youth_persona import youth_persona_to_text
 from .youth_prompt import (build_scene_prompt, scene_friction_plan,
@@ -345,14 +344,9 @@ def estimate_reserve_targets(ctx: GenerationContext,
     return targets, info
 
 
-def _target_caps(target: float) -> dict[str, float]:
-    """목표 비중 → 수준별 상한. 가벼운 계산이라 캐시 없이 매번 만든다."""
-    return shape_caps(target)
-
-
 def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
                               probs: dict, level: str | None):
-    """응답자별 유보 상한 배선 (C3 + 4차 ② + 9차).
+    """응답자별 유보 상한 배선 (C3 + 4차 ②).
 
     두 상한을 한 번에 적용한다(질량 보존·로그 1건):
       - **순수 유보**: 관심도 "낮음"만 (C3 현행). 다른 수준은 순수 유보 상한 없음.
@@ -365,12 +359,11 @@ def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
         하고 `only_nonopinion_substantive`로 거절돼, 그 로그가 "상한이 무당을
         눌렀다"로 오독됐다). 역할 판정은 party_balance.is_party_question.
 
-    **9차 — 문항 목표가 있으면 상한의 수준을 목표가 정한다.** 티어 고정값은
-    문항과 무관한 하나의 가정이라, 모델이 특정 문항의 유보를 크게 추정하면
-    그대로 통과한다. 목표가 있으면 그 문항의 상한을
-    `목표 × 관심도 모양값(가중평균 1로 정규화)`으로 바꾼다 — 수준은 목표가,
-    모양은 기존 티어 구조가 담당한다. 순수 유보도 **전 관심도**에 건다
-    (목표가 문항 수준으로 정해졌으므로 '낮음'만 누를 이유가 없다).
+    10차(이슈 #72)에서 바뀐 점: 9차는 문항별 목표를 이 함수의 상한 **수준**으로
+    걸었는데, 유보를 확률 단계에서 깎으면 초과분이 그 응답자의 실질 비율대로
+    재배분되어 문항의 의견 비율이 흔들렸다(저관여 층이 더 중도적). 그래서 이
+    함수는 **8차 동작으로 되돌리고**, 문항별 목표는 생성 후 집계 단계의
+    `core/reserve_alloc.allocate_reserve`(유보 비율 정규화)가 쓴다.
 
     상한 대상(순수·복합)이 없는 문항·수준은 (probs, None)을 반환하고 로그도
     남기지 않는다 — 기존 배선 계약(낮음만 로그)을 유지하기 위함이다.
@@ -389,20 +382,6 @@ def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
         # "유보 상한이 무당을 눌렀다"로 오독됐다(6차·7차 기록). 동작은 같고
         # 계측만 정직해진다.
         return probs, None
-    targets = getattr(ctx, "reserve_targets", None) or {}
-    target = targets.get(str(q.get("id"))) if targets else None
-    if target:
-        # 9차: 문항 목표 기반 상한 — 목표·모양값·로그가 모두 이 경로를 탄다.
-        caps = _target_caps(float(target))
-        cap = cap_at_level(level, caps)
-        capped, info = apply_reserve_cap(
-            probs, options, cap,
-            composite_cap=(cap if composite_labels(options) else None))
-        log = getattr(ctx, "cap_log", None)
-        if log is None:
-            log = ctx.cap_log = []
-        log.append(info)
-        return capped, info
     pure_cap = cap_for_level("낮음") if level == "낮음" else NO_CAP
     composite_cap = None
     if composite_labels(options):

@@ -41,6 +41,7 @@ from .political_block import (detect_political_roles, has_political_cells,
                               summarize_political_block)
 from .question_types import get_question_type
 from .reserve_cap import summarize_cap_log
+from .reserve_alloc import allocate_reserve, format_reserve_alloc
 from .reserve_target import realized_reserve_shares
 from .strategies import (GenerationContext, estimate_reserve_targets,
                          get_strategy, select_strategy)
@@ -1373,6 +1374,22 @@ class GenerationService:
                             if self.last_checkpoint else ""),
         }
 
+        # 10차 — 유보 비율 정규화(부동층 비례 배분).
+        # 문항별 목표(`_rt_targets`)는 9차에서 확률 상한의 수준으로 썼는데,
+        # 유보를 확률 단계에서 깎으면 초과분이 **그 응답자의** 실질 비율대로
+        # 재배분되어 저관여 층의 중도적 의견이 문항 전체 의견 비율을 끌어당겼다
+        # (Q3 '아니다' 과대). 그래서 배분은 집계 단계에서 **문항의 집계 의견
+        # 비율**을 따라 한다 — 의견 비율은 보존되고 유보 수준만 목표가 된다.
+        # 배치·난수와 무관한 결정론이라 재개·재실행에서 같은 결과가 나온다.
+        _alloc_info: dict = {}
+        if _rt_targets and rows:
+            try:
+                rows, _alloc_info = allocate_reserve(rows, questions, _rt_targets)
+            except Exception as e:      # 배분 실패로 실행을 죽이지 않는다
+                _alloc_info = {"적용": False,
+                               "사유": f"배분 예외: {str(e) or type(e).__name__}"[:200]}
+        self._last_reserve_alloc = _alloc_info
+
         if persona_source == "nemotron":
             profile_cols = list(self.NEMOTRON_PROFILE_COLS)
         elif is_youth:
@@ -1428,6 +1445,10 @@ class GenerationService:
             except Exception:
                 _rt_log["실현"] = {}
             self.last_estimation["유보 목표"] = _rt_log
+        # 10차: 유보 비율 정규화(집계 배분) 계측 — 배분 전→후와 이동 건수.
+        _alloc = getattr(self, "_last_reserve_alloc", None)
+        if isinstance(_alloc, dict) and _alloc:
+            self.last_estimation["유보 정규화"] = _alloc
         # 4차 ①-A: 정당 지지 문항의 셀 단위 군소정당 상한 계측.
         # 정당 문항이 없는 프로젝트(680·일반 조사)는 트래커가 없어 키를 넣지 않는다.
         _party_balancers = getattr(ctx, "party_balancers", None) or {}
@@ -1471,7 +1492,11 @@ class GenerationService:
         # 9차: 문항별 유보 목표/실현을 생성 기록에도 한 줄로 남긴다.
         _rt_meta = self.last_estimation.get("유보 목표")
         if isinstance(_rt_meta, dict) and _rt_meta.get("적용"):
-            self.last_gen_meta["유보 목표"] = format_reserve_target(_rt_meta)        # 4차 ①-B: 정치 블록 표 사용/폴백을 생성 기록에 한 줄로 남긴다
+            self.last_gen_meta["유보 목표"] = format_reserve_target(_rt_meta)
+        # 10차: 유보 비율 정규화 결과 한 줄.
+        _alloc_meta = self.last_estimation.get("유보 정규화")
+        if isinstance(_alloc_meta, dict) and _alloc_meta:
+            self.last_gen_meta["유보 정규화"] = format_reserve_alloc(_alloc_meta)        # 4차 ①-B: 정치 블록 표 사용/폴백을 생성 기록에 한 줄로 남긴다
         # (5단계 metric은 문대리 1~3줄 — format_political_block).
         if isinstance(_block_log, dict) and _block_log:
             self.last_gen_meta["정치 블록 표"] = format_political_block(
