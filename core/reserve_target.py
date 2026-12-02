@@ -1,5 +1,12 @@
 """문항별 유보 목표 추정 (9차 캘리브레이션 — 피주임).
 
+11차(2026-12-02): 목표를 그대로 쓰지 않고 **생성 결과의 실현 유보 비중과
+평균**한다(`blend_reserve_targets`). 추출 목표는 유보를 잔여로 계산해
+과소, 생성 결과(응답자별 추정)는 확신 없는 응답을 유보로 적어 과대 쪽으로
+기울기 때문에, 편향 방향이 반대인 두 값을 중립적으로 평균한다 — 정치 블록의
+무당·유보 목표 보정(`core/political_block.blend_undecided_margin`)과 같은
+설계다. 자세한 배경은 `blend_reserve_targets` 참고.
+
 ## 문제
 
 유보 확률 상한(`core/reserve_cap.py`)은 지금까지 **관심도 티어 고정값**으로만
@@ -351,6 +358,87 @@ def realized_reserve_shares(rows: list[dict],
         hit = sum(1 for v in vals if v in wanted)
         out[qid] = round(hit / len(vals) * 100, 1)
     return out
+
+
+# ---------------------------------------------------------------------------
+# 11차 — 목표 보정 (추출 목표 ↔ 생성 실현)
+#
+# 10차 1,000명 검증에서 문항별 유보 목표가 실측을 크게 밑돌았다(Q4·Q5·Q3).
+# 목표에 맞춰 유보를 깎은 질량이 실질 보기로 배분되므로, 목표가 낮으면 그
+# 문항의 의견 비중이 통째로 부풀어 MAE가 커진다. 반대로 생성 결과(응답자별
+# 추정의 실현 유보)는 확신 없는 응답을 유보로 적어 과대 쪽으로 기운다 —
+# 8~10차에서 문항별 실현 유보는 대체로 목표보다 높았고, 유보가 큰 문항에서는
+# 실현이 실측 수준에 가까웠다.
+#
+# 두 값은 같은 모수를 재는 서로 다른 추정이고 편향 방향이 반대다. 그래서
+# 한쪽을 정답으로 삼지 않고 산술평균을 쓴다(중립 가중 0.5). 벤치마크 수치를
+# 코드에 넣지 않는다는 원칙은 그대로다 — 보정은 실행 중에 얻은 두 값만 쓴다.
+# ---------------------------------------------------------------------------
+RESERVE_TARGET_BLEND_WEIGHT = 0.5
+
+
+def blend_reserve_targets(targets: dict | None,
+                          realized_pct: dict | None,
+                          weight: float = RESERVE_TARGET_BLEND_WEIGHT,
+                          low: float = RESERVE_TARGET_MIN,
+                          high: float = RESERVE_TARGET_MAX,
+                          ) -> tuple[dict[str, float], dict]:
+    """추출 목표와 생성 실현 유보 비중을 평균해 적용 목표를 정한다.
+
+    Args:
+        targets: {문항 id: 추출 목표(0~1)}.
+        realized_pct: {문항 id: 생성 결과의 실현 유보 비중(**%)} —
+                      `realized_reserve_shares`가 돌려주는 단위 그대로.
+        weight: 추출 목표 쪽 가중치(0~1). 기본 0.5(중립).
+        low, high: 적용 목표 허용 범위(0~1).
+
+    Returns:
+        (적용 목표, info)
+        info = {"적용": bool, "가중": w, "추출": {qid: %}, "실현": {qid: %},
+                "보정": {qid: %}, "변화": {qid: %p}, "사유": str}
+
+    두 값 중 하나라도 없거나 0~100 범위를 벗어나면 그 문항은 추출 목표를
+    그대로 쓴다(실현이 없는데 0으로 읽어 목표를 끌어내리지 않는다).
+    """
+    src: dict[str, float] = {}
+    for k, v in (targets or {}).items():
+        try:
+            src[str(k)] = float(v)
+        except (TypeError, ValueError):
+            continue
+    real = {}
+    for k, v in (realized_pct or {}).items():
+        try:
+            val = float(v)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 < val <= 100.0:
+            real[str(k)] = val
+    info: dict = {"적용": False, "가중": round(float(weight), 4),
+                  "추출": {}, "실현": {}, "보정": {}, "변화": {}, "사유": ""}
+    if not src:
+        info["사유"] = "추출 목표 없음"
+        return {}, info
+    w = min(max(float(weight), 0.0), 1.0)
+    out: dict[str, float] = {}
+    changed = 0
+    for qid, val in src.items():
+        base = min(float(high), max(float(low), val))
+        out[qid] = base
+        info["추출"][qid] = round(base * 100, 1)
+        got = real.get(qid)
+        if got is None:
+            continue
+        info["실현"][qid] = round(got, 1)
+        blended = (w * base + (1.0 - w) * (got / 100.0))
+        blended = min(float(high), max(float(low), blended))
+        out[qid] = blended
+        info["보정"][qid] = round(blended * 100, 1)
+        info["변화"][qid] = round((blended - base) * 100.0, 1)
+        changed += 1
+    info["적용"] = changed > 0
+    info["사유"] = ("추출·실현 혼합" if changed else "실현 값 없음 — 추출 목표 유지")
+    return out, info
 
 
 def composite_target_options(q: dict) -> list[str]:

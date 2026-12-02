@@ -42,7 +42,7 @@ from .political_block import (detect_political_roles, has_political_cells,
 from .question_types import get_question_type
 from .reserve_cap import summarize_cap_log
 from .reserve_alloc import allocate_reserve, format_reserve_alloc
-from .reserve_target import realized_reserve_shares
+from .reserve_target import blend_reserve_targets, realized_reserve_shares
 from .strategies import (GenerationContext, estimate_reserve_targets,
                          get_strategy, select_strategy)
 from .youth_persona import (sample_youth_personas, youth_persona_to_text,
@@ -1381,10 +1381,31 @@ class GenerationService:
         # (Q3 '아니다' 과대). 그래서 배분은 집계 단계에서 **문항의 집계 의견
         # 비율**을 따라 한다 — 의견 비율은 보존되고 유보 수준만 목표가 된다.
         # 배치·난수와 무관한 결정론이라 재개·재실행에서 같은 결과가 나온다.
-        _alloc_info: dict = {}
+        # 11차 — 배분에 쓰는 목표를 보정한다. 추출 목표(9차)는 유보를 잔여로
+        # 계산해 과소, 생성 결과의 실현 유보는 과대 쪽으로 기울어 편향 방향이
+        # 반대다. 배분 **전** 응답에서 실현 유보 비중을 세어 두 값의 평균을
+        # 적용 목표로 쓴다(`blend_reserve_targets`). 실현을 못 세면 추출 목표
+        # 그대로다 — 보정 실패로 실행을 죽이지 않는다.
+        _rt_applied = dict(_rt_targets)
+        _rt_blend: dict = {}
         if _rt_targets and rows:
             try:
-                rows, _alloc_info = allocate_reserve(rows, questions, _rt_targets)
+                _blended, _rt_blend = blend_reserve_targets(
+                    _rt_targets, realized_reserve_shares(rows, questions))
+                if _rt_blend.get("적용") and _blended:
+                    _rt_applied = _blended
+            except Exception as e:      # 보정 실패로 실행을 죽이지 않는다
+                _rt_applied = dict(_rt_targets)
+                _rt_blend = {"적용": False,
+                             "사유": f"보정 예외: {str(e) or type(e).__name__}"[:200]}
+            if isinstance(_rt_info, dict):
+                _rt_info = dict(_rt_info)
+                _rt_info["보정"] = _rt_blend
+                ctx.reserve_target_info = _rt_info
+        _alloc_info: dict = {}
+        if _rt_applied and rows:
+            try:
+                rows, _alloc_info = allocate_reserve(rows, questions, _rt_applied)
             except Exception as e:      # 배분 실패로 실행을 죽이지 않는다
                 _alloc_info = {"적용": False,
                                "사유": f"배분 예외: {str(e) or type(e).__name__}"[:200]}
