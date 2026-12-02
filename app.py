@@ -3728,6 +3728,7 @@ def step5():
                                   format_reserve_target,
                                   margin_detail_tables,
                                   reference_distribution_from_records)
+    from core.reserve_alloc import format_reserve_alloc
     panel_ref = None
     if store.get("persona_source") == "nemotron":
         try:
@@ -3872,6 +3873,22 @@ def step5():
                 "문항별 유보 비중 목표(응답자 없이 별도 추정 2회, 문항마다 큰 값)"
                 "와 생성 결과의 실현 비중 — 상한의 수준은 목표가, 관심도 티어는 "
                 "모양만 담당합니다."
+            )
+        except (TypeError, ValueError):
+            pass
+
+    # 10차 유보 비율 정규화 표시: 문항별 목표를 집계 단계에서 맞춘 결과
+    # (배분 전→후, 이동 건수). 이 처리는 **개별 응답의 답을 재배정**하므로
+    # 화면에서 명시한다 — 값이 없으면(목표·대상 없음) 표시하지 않는다.
+    _alloc_summary = (store.get("gen_estimation") or {}).get("유보 정규화")
+    if isinstance(_alloc_summary, dict) and _alloc_summary:
+        try:
+            st.metric("유보 정규화", format_reserve_alloc(_alloc_summary))
+            st.caption(
+                "문항별 유보 비중 목표를 넘는 유보 응답을, 그 문항의 집계 의견 "
+                "비율대로 실질 보기에 재배정했습니다(유보 비율 정규화·부동층 "
+                "비례 배분, 난수 없이 결정론적). 의견 비율은 보존되고 유보 "
+                "수준만 목표에 맞춰집니다."
             )
         except (TypeError, ValueError):
             pass
