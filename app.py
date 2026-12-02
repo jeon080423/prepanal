@@ -672,26 +672,14 @@ def theory_dialog():
     _render_theory_content()
 
 def _render_product_page():
-    """모델 대표성 페이지 — 모델 상세 설명 + 대표성.
+    """대표성 페이지 — 모델 상세 설명 + 대표성.
 
-    랜딩 네비 '모델 대표성'와 앱 주 메뉴에서 들어온다. 로그인 여부와 무관하게 보인다.
+    랜딩 네비 '대표성'과 앱 주 메뉴에서 들어온다. 로그인 여부와 무관하게 보인다.
+    2026-12-02 지시: 상단을 랜딩페이지 상단(로고 + 메뉴 + 로그인)과 같게 통일하고,
+    '← 랜딩으로' 버튼은 없앤다. 상단은 랜딩과 같은 `_render_site_nav('product')`가
+    그리고, 현재 페이지인 '대표성' 메뉴만 활성 표시된다.
     """
-    # 상단: 뒤로 + 앱으로/로그인 — 양쪽 버튼을 같은 너비·같은 높이로 맞춤
-    c_back, c_spacer, c_go = st.columns([1, 4, 1], vertical_alignment="center")
-    with c_back:
-        if st.button("← 랜딩으로", key="btn_product_back_landing", use_container_width=True):
-            st.session_state["show_product"] = False
-            st.query_params.clear()
-            st.rerun()
-    with c_go:
-        if is_code_verified():
-            if st.button("앱으로 →", key="btn_product_go_app", use_container_width=True):
-                st.session_state["show_product"] = False
-                st.query_params.clear()
-                st.rerun()
-        else:
-            if st.button("로그인", key="btn_product_login", use_container_width=True):
-                _enter_app()
+    _render_site_nav("product")
     # 타이틀 — 랜딩 히어로와 같은 타이포그래피(HTML)
     st.markdown(
         '<div style="padding: 0.4rem 0 0.2rem 0;">'
@@ -1891,6 +1879,64 @@ def _report_mockup_html():
     )
 
 
+def _render_site_nav(active_page: str = "landing"):
+    """랜딩·대표성 페이지가 함께 쓰는 상단 네비게이션 (로고 + 메뉴 + 로그인/내 계정).
+
+    두 페이지의 상단이 똑같이 보이도록 이 함수 하나로만 그린다. 네비 4개 항목을
+    하나의 HTML 블록으로 묶어 줄·폰트를 맞추고, 오른쪽은 로그인 전에는 '로그인',
+    로그인 후에는 '👤 내 계정'(누르면 앱으로 복귀) 버튼이다 (B-6).
+
+    active_page: 현재 페이지 이름('landing' 또는 'product'). 해당 메뉴 항목을
+    딥틸(#176F68)·굵게로 활성 표시하고, 그 항목은 자기 자신으로 가는 링크 대신
+    같은 서체의 <span>으로 그려 불필요한 새로고침을 만들지 않는다.
+    기능·요금제·문의는 랜딩 안의 섹션 앵커라 대표성 페이지에서는 랜딩('/')으로
+    돌아가 그 구역을 가리킨다.
+    """
+    on_product = active_page == "product"
+    # 섹션 앵커는 랜딩 문서에만 있으므로 대표성 페이지에서는 랜딩 경로를 앞에 붙인다.
+    _anchor = "/" if on_product else ""
+
+    def _nav_item(label: str, href: str, active: bool = False, last: bool = False) -> str:
+        style = (
+            f"color:{'#176F68' if active else '#5A6E6B'};"
+            f" font-weight:{'700' if active else '400'}; text-decoration:none;"
+            + ("" if last else " margin-right:18px;")
+        )
+        tag = "span" if active else "a"
+        attr = "" if active else f' href="{href}"'
+        return f'<{tag}{attr} style="{style}">{label}</{tag}>'
+
+    nav_logo, nav_login = st.columns([6, 1], vertical_alignment="center")
+    with nav_logo:
+        st.markdown(
+            '<div style="display:flex; align-items:baseline; gap:14px;">'
+            '<span style="font-size:22px; font-weight:800; color:#176F68; letter-spacing:-0.02em;">MetriX</span>'
+            '<span style="font-size:18px; font-weight:800; color:#176F68;">PrePanel</span>'
+            '<span style="font-size:14px;">'
+            + _nav_item("대표성", "?page=product", active=on_product)
+            + _nav_item("기능", f"{_anchor}#pp-how")
+            + _nav_item("요금제", f"{_anchor}#pp-pricing")
+            + _nav_item("문의", f"{_anchor}#pp-contact", last=True)
+            + "</span>"
+            "</div>",
+            unsafe_allow_html=True,
+        )
+    with nav_login:
+        if is_code_verified():
+            # 로그인 상태에서 랜딩으로 돌아와도 '로그인' 버튼이 그대로 보이면
+            # 혼란스럽다. 로그인 상태 표시로 바꾸고, 누르면 앱으로 복귀한다 (B-6).
+            if st.button("👤 내 계정", key=f"site_nav_account_{active_page}", use_container_width=True):
+                st.session_state["show_product"] = False
+                st.session_state["show_benchmark"] = False
+                st.session_state["show_landing"] = False
+                if on_product:
+                    # ?page=product가 남아 있으면 다시 이 페이지로 돌아온다.
+                    st.query_params.clear()
+                st.rerun()
+        elif st.button("로그인", key=f"site_nav_login_{active_page}", use_container_width=True):
+            _enter_app()
+
+
 def _render_landing():
     """첫 화면 — 인덱스 랜딩페이지 (Qualtrics 방식). 로그인 전에는 앱 대신 이 화면을 보여준다.
 
@@ -1920,33 +1966,8 @@ def _render_landing():
         unsafe_allow_html=True,
     )
     # 상단 네비: 로고 + 메뉴 + 로그인만 ('무료로 시작하기' 버튼 삭제)
-    # 네비 4개 항목을 하나의 HTML 블록으로 통일해 줄·폰트를 맞춤.
-    # '대표성'는 쿼리파라미터 링크(?page=product)로 상세 페이지로 이동,
-    # 기능·요금제·문의는 섹션 앵커.
-    nav_logo, nav_login = st.columns([6, 1], vertical_alignment="center")
-    with nav_logo:
-        st.markdown(
-            '<div style="display:flex; align-items:baseline; gap:14px;">'
-            '<span style="font-size:22px; font-weight:800; color:#176F68; letter-spacing:-0.02em;">MetriX</span>'
-            '<span style="font-size:18px; font-weight:800; color:#176F68;">PrePanel</span>'
-            '<span style="font-size:14px;">'
-            '<a href="?page=product" style="color:#5A6E6B; text-decoration:none; margin-right:18px;">대표성</a>'
-            '<a href="#pp-how" style="color:#5A6E6B; text-decoration:none; margin-right:18px;">기능</a>'
-            '<a href="#pp-pricing" style="color:#5A6E6B; text-decoration:none; margin-right:18px;">요금제</a>'
-            '<a href="#pp-contact" style="color:#5A6E6B; text-decoration:none;">문의</a>'
-            "</span>"
-            "</div>",
-            unsafe_allow_html=True,
-        )
-    with nav_login:
-        if is_code_verified():
-            # 로그인 상태에서 랜딩으로 돌아와도 '로그인' 버튼이 그대로 보이면
-            # 혼란스럽다. 로그인 상태 표시로 바꾸고, 누르면 앱으로 복귀한다 (B-6).
-            if st.button("👤 내 계정", key="landing_account_btn", use_container_width=True):
-                st.session_state["show_landing"] = False
-                st.rerun()
-        elif st.button("로그인", key="landing_login_btn", use_container_width=True):
-            _enter_app()
+    # 대표성 페이지와 같은 함수로 그린다 — 두 페이지 상단이 똑같이 보이게 한다.
+    _render_site_nav("landing")
     st.divider()
     # 히어로: 좌 텍스트 + 우 리포트 목업
     st.markdown('<div id="pp-product"></div>', unsafe_allow_html=True)

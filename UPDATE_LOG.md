@@ -4,6 +4,16 @@
 
 ## 2026-12-02
 
+- **대표성 페이지 상단 네비를 랜딩과 통일 · '← 랜딩으로' 제거 (2026-12-02, 이슈 #80, 브랜치 `pickle/80`)**
+  - 지시: '대표성' 페이지(`?page=product`) 상단을 랜딩페이지 상단과 같게 바꾸고, '랜딩으로 가기' 버튼을 없앤다.
+  - `app.py`: 랜딩 상단 네비(로고 + 메뉴 4개 + 로그인/내 계정)를 `_render_site_nav(active_page)` 하나로 빼서 두 페이지가 같은 함수로 상단을 그리게 했다. `_render_landing`은 `_render_site_nav("landing")` 호출로 바꾸고, `_render_product_page`는 `st.columns([1,4,1])`의 `← 랜딩으로`·`앱으로 →`/`로그인` 버튼 행을 지우고 `_render_site_nav("product")`로 대체했다.
+  - 활성 표시: 현재 페이지 메뉴 항목은 딥틸(#176F68)·굵게. 자기 자신으로 가는 링크 대신 같은 서체의 `<span>`으로 그려 불필요한 새로고침을 만들지 않는다. 대표성 페이지에서는 '대표성'이 활성이고, 랜딩은 자기 메뉴 항목이 없어 활성 없음(기존과 동일).
+  - 섹션 앵커: 기능·요금제·문의는 랜딩 문서 안의 `#pp-how`·`#pp-pricing`·`#pp-contact`라 대표성 페이지에서는 `/#pp-how`처럼 랜딩 경로를 앞에 붙여, 랜딩으로 돌아가 그 구역을 가리키게 했다.
+  - 오른쪽 버튼: 랜딩과 같은 `로그인`/`👤 내 계정`. '내 계정'은 `show_product`·`show_benchmark`·`show_landing`을 모두 끄고(대표성 페이지에서는 `?page=product` 쿼리도 지움) 앱으로 복귀한다 — 기존 `앱으로 →`가 하던 이동을 그대로 맡는다. 위젯 key는 페이지별 `site_nav_account_{page}`·`site_nav_login_{page}`.
+  - 무변경: 페이지 제목 `PrePanel 모델 대표성`·서브타이틀·본문 전체, '기존 조사와 결과 비교 보기' 버튼, 벤치마크 페이지의 `← 모델 대표성` 버튼, 랜딩 히어로·본문, 라우팅(`?page=product`·`show_product`).
+  - 테스트: `python3 -m pytest -q` → **1080 passed, 1 failed** (base `3d3d4a4`와 동일 — `tests/test_nemotron.py::test_extract_distribution_close_to_original`, `data/extract_metrics.json` 부재).
+  - 미검증: 라이브 반영은 머지 약 1분 뒤 `?page=product`를 열어 확인한다(11차 목표 보정 검증이 도는 중이라 **Reboot 금지**).
+
 - **랜딩 메뉴명 '모델 대표성' → '대표성' 축약 (2026-12-02, 이슈 #78, 브랜치 `pickle/78`)**
   - 지시: 랜딩페이지 메뉴명을 `대표성`으로. 지시 문자열 `모델의 대표성`은 저장소에 없고 실제 노출 문구가 `모델 대표성`이라 같은 메뉴 항목 두 곳을 함께 줄였다 — 랜딩 상단 네비 링크(`?page=product`)와 앱 헤더 `⋯ 더보기` 버튼. 두 곳의 주석·docstring도 실제 라벨에 맞춰 갱신.
   - 무변경: 상세 페이지 제목 `PrePanel 모델 대표성`·서브타이틀, 벤치마크 페이지 뒤로 버튼(`← 모델 대표성`), 대표성 본문 설명. 메뉴 클릭 동작(`?page=product`, `show_product`)과 `key`(`btn_mainmenu_product`)는 그대로.
