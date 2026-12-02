@@ -1,14 +1,19 @@
-"""유보 목표 보정(추출 ↔ 생성 실현 평균) 테스트 — 11차 (피주임).
+"""유보 목표 보정(추출 ↔ 생성 실현) 테스트 — 11차 · 12차 안전장치 (피주임).
 
 대상: core/reserve_target.blend_reserve_targets
 
 고정하는 계약:
-    ① 평균 — 적용 목표는 추출 목표와 실현 유보 비중의 가중 산술평균이다.
-    ② 단위 — 실현은 `realized_reserve_shares`의 **퍼센트**를 받고, 목표는
+    ① 평균 — 적용 목표는 추출 목표와 실현 유보 비중의 가중 산술평균이다
+       (평균이 추출 목표를 **올리는** 경우).
+    ② 하향 금지(12차) — 평균이 추출 목표보다 낮아지면 평균을 버리고 추출
+       목표를 유지한다(둘 다 과소인 문항에서 목표를 더 끌어내리지 않는다).
+       `allow_downgrade=True`로 11차 동작을 그대로 되살릴 수 있다.
+    ③ 단위 — 실현은 `realized_reserve_shares`의 **퍼센트**를 받고, 목표는
        0~1 비중으로 돌려준다(두 단위를 섞지 않는다).
-    ③ 실현 없음/이상값(0·100 초과·문자열) → 그 문항은 추출 목표 유지.
-    ④ 허용 범위 — 결과는 항상 [low, high] 안으로 잘린다.
-    ⑤ 순수 — 입력 dict를 수정하지 않고, 같은 입력이면 같은 결과.
+    ④ 실현 없음/이상값(0·100 초과·문자열) → 그 문항은 추출 목표 유지.
+    ⑤ 허용 범위 — 결과는 항상 [low, high] 안으로 잘리고, 하한으로 잘린 값이
+       추출 목표보다 낮아도 추출 목표를 지킨다.
+    ⑥ 순수 — 입력 dict를 수정하지 않고, 같은 입력이면 같은 결과.
 
 실제 LLM 호출 없음. 벤치마크 수치 없음(tests/forbidden_tokens.txt 가드 전제).
 """
@@ -98,6 +103,63 @@ class TestBlend:
         assert info["적용"] is False
 
 
+class TestDownwardSafety:
+    """12차 안전장치 — 하향 보정 금지(둘 다 과소일 때 목표를 끌어내리지 않는다)."""
+
+    def test_downward_mean_is_blocked(self):
+        # 추출 7.0 · 실현 5.7 — 평균 6.3 대신 추출 7.0을 지킨다.
+        out, info = blend_reserve_targets({"Q5": 0.07}, {"Q5": 5.7})
+        assert out["Q5"] == pytest.approx(0.07, abs=1e-9)
+        assert info["유지"]["Q5"] == pytest.approx(7.0, abs=0.05)
+        assert info["차단"]["Q5"] == pytest.approx(-0.65, abs=0.05)
+        assert "Q5" not in info["보정"]
+        assert "Q5" not in info["변화"]
+        assert info["적용"] is True
+        assert info["사유"] == "하향 보정 차단 — 추출 목표 유지"
+
+    def test_upward_mean_still_applies(self):
+        # 11차가 개선한 쪽(실현 > 추출)은 그대로 평균한다 — 684호 Q4·Q5 재현.
+        out, info = blend_reserve_targets({"Q4": 0.17}, {"Q4": 22.9})
+        assert out["Q4"] == pytest.approx((0.17 + 0.229) / 2, abs=1e-9)
+        assert info["보정"]["Q4"] == pytest.approx(20.0, abs=0.1)
+        assert info["유지"] == {}
+
+    def test_mixed_up_and_down(self):
+        out, info = blend_reserve_targets(
+            {"Q1": 0.10, "Q3": 0.08, "Q5": 0.07},
+            {"Q1": 16.0, "Q3": 20.0, "Q5": 5.7})
+        assert out["Q1"] == pytest.approx(0.13, abs=1e-9)      # 올라감
+        assert out["Q3"] == pytest.approx(0.14, abs=1e-9)      # 올라감
+        assert out["Q5"] == pytest.approx(0.07, abs=1e-9)      # 유지
+        assert set(info["보정"]) == {"Q1", "Q3"}
+        assert set(info["유지"]) == {"Q5"}
+        assert "하향 보정 차단 1건" in info["사유"]
+
+    def test_equal_values_do_not_move_target(self):
+        out, info = blend_reserve_targets({"Q2": 0.12}, {"Q2": 12.0})
+        assert out["Q2"] == pytest.approx(0.12, abs=1e-9)
+        assert info["유지"] == {}
+
+    def test_clamp_floor_never_lowers_below_extract(self):
+        # 평균이 하한(2%)으로 잘려도 추출 목표(2.3%)보다 낮추지는 않는다.
+        out, info = blend_reserve_targets({"Q1": 0.023}, {"Q1": 0.1})
+        assert out["Q1"] == pytest.approx(0.023, abs=1e-9)
+        assert info["유지"]["Q1"] == pytest.approx(2.3, abs=0.05)
+
+    def test_allow_downgrade_restores_11th_behavior(self):
+        out, info = blend_reserve_targets({"Q5": 0.07}, {"Q5": 5.7},
+                                          allow_downgrade=True)
+        assert out["Q5"] == pytest.approx((0.07 + 0.057) / 2, abs=1e-9)
+        assert info["보정"]["Q5"] == pytest.approx(6.3, abs=0.05)
+        assert info["유지"] == {}
+
+    def test_safety_is_the_default(self):
+        from core.reserve_target import RESERVE_TARGET_ALLOW_DOWNGRADE
+        assert RESERVE_TARGET_ALLOW_DOWNGRADE is False
+        out, _ = blend_reserve_targets({"Q5": 0.07}, {"Q5": 5.7})
+        assert out["Q5"] == pytest.approx(0.07, abs=1e-9)
+
+
 class TestWiring:
     """services 배선 — 배분 목표가 보정값이고 계측에 남는다."""
 
@@ -126,3 +188,18 @@ class TestWiring:
              "options": ["그렇다", "아니다", "잘 모르겠다(의견 유보)"]}],
             {"Q3": 0.10})
         assert alloc2["문항"]["Q3"]["이동 건수"] > alloc["문항"]["Q3"]["이동 건수"]
+
+    def test_allocate_keeps_extract_target_when_realized_is_lower(self):
+        """실현(5.7%)이 추출(7.0%)보다 낮아도 배분 목표는 7.0%에서 내려가지 않는다."""
+        from core.reserve_alloc import allocate_reserve
+
+        rows = ([{"Q5": "주식"}] * 94
+                + [{"Q5": "잘 모르겠다(의견 유보)"}] * 6)      # 실현 유보 6%
+        applied, info = blend_reserve_targets({"Q5": 0.07}, {"Q5": 6.0})
+        assert applied["Q5"] == pytest.approx(0.07, abs=1e-9)
+        out, alloc = allocate_reserve(rows, [
+            {"id": "Q5", "text": "문항", "type": "single",
+             "options": ["주식", "잘 모르겠다(의견 유보)"]}], applied)
+        assert alloc["문항"]["Q5"]["목표"] == pytest.approx(7.0, abs=0.05)
+        # 유보가 이미 목표 이하이면 배분이 깎을 것이 없다.
+        assert alloc["문항"]["Q5"]["이동 건수"] == 0
