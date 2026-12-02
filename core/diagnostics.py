@@ -644,11 +644,16 @@ def format_reserve_target(info: dict | None) -> str:
     if targets:
         text += f" · {targets} (%)"
     # 11차: 배분에 실제로 쓰는 보정 목표(추출 ↔ 실현 평균).
+    # 12차: 평균이 추출 목표를 끌어내린 문항은 추출 목표를 지키므로 '유지'로
+    # 따로 보여 준다(적용 목표는 둘을 합친 값).
     blend = info.get("보정") or {}
     if isinstance(blend, dict) and blend.get("적용"):
         adjusted = _pct_pairs(blend.get("보정"))
         if adjusted:
             text += f" · 보정 {adjusted} (%)"
+        held = _pct_pairs(blend.get("유지"))
+        if held:
+            text += f" · 유지 {held} (%)"
     if realized:
         text += f" · 실현 {realized} (%)"
     calls = info.get("호출")

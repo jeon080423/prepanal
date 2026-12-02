@@ -4,6 +4,14 @@
 
 ## 2026-12-02
 
+- **유보 목표 하향 보정 금지 안전장치 — 680호 비정치 Q5 유보 악화 해소 (2026-12-02, 이슈 #82, 브랜치 `pickle/82`)**
+  - 배경: 11차 목표 보정(#76)은 684호에서 3/3 PASS를 냈지만, 비정치 680호 300명 재검증에서 8보기 자산 문항(Q5)이 추출 7.0% · 배분 전 실현 5.7% 로 **둘 다 실측(15%)보다 낮은** 문항이었다. 두 값의 평균 6.3% 가 목표를 더 끌어내려 최종 유보가 5.7%(-9.3%p, C3 -6.3%p보다 악화)가 됐다.
+  - `core/reserve_target.py`: `blend_reserve_targets` 에 `allow_downgrade` 인자(기본 False, 상수 `RESERVE_TARGET_ALLOW_DOWNGRADE`)를 추가 — 평균이 추출 목표보다 낮아지면 평균을 버리고 **추출 목표를 유지**한다. 상향(실현 > 추출)은 11차처럼 평균하므로 684호 Q3·Q4·Q5 개선은 그대로 남는다. 허용 범위(0.02~0.45) 클램프도 추출 목표 아래로는 내리지 않는다.
+  - 계측: `info` 에 `유지`(지킨 문항 %)·`차단`(막은 하락 폭 %p)·`사유` 를 더하고, `보정` 에는 실제로 올라간 문항만 담는다.
+  - `core/diagnostics.format_reserve_target` · `app.py`: 5단계 `유보 목표` 줄에 `유지 … (%)` 를 덧붙이고 캡션에 안전장치 문구를 넣었다.
+  - 테스트: `tests/test_reserve_target_blend.py` 에 하향 차단·상향 유지(11차 회귀)·혼합·클램프 하한·`allow_downgrade=True` 복원·기본값 고정·배분 배선을 추가. `python3 -m pytest -q` → **1088 passed, 1 failed**(base `6981652` 와 동일한 `tests/test_nemotron.py::test_extract_distribution_close_to_original`, `data/extract_metrics.json` 부재).
+  - 미검증: 효과는 머지 후 Reboot → 680호 비정치 300명 재검증(Q5 유보 개선·평균 MAE ≤4.78%p)과 684호 300명 회귀(3.34%p·3/3 PASS 유지)로 확인한다.
+
 - **대표성 페이지 상단 네비를 랜딩과 통일 · '← 랜딩으로' 제거 (2026-12-02, 이슈 #80, 브랜치 `pickle/80`)**
   - 지시: '대표성' 페이지(`?page=product`) 상단을 랜딩페이지 상단과 같게 바꾸고, '랜딩으로 가기' 버튼을 없앤다.
   - `app.py`: 랜딩 상단 네비(로고 + 메뉴 4개 + 로그인/내 계정)를 `_render_site_nav(active_page)` 하나로 빼서 두 페이지가 같은 함수로 상단을 그리게 했다. `_render_landing`은 `_render_site_nav("landing")` 호출로 바꾸고, `_render_product_page`는 `st.columns([1,4,1])`의 `← 랜딩으로`·`앱으로 →`/`로그인` 버튼 행을 지우고 `_render_site_nav("product")`로 대체했다.

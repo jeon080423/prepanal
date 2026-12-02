@@ -7,6 +7,11 @@
 무당·유보 목표 보정(`core/political_block.blend_undecided_margin`)과 같은
 설계다. 자세한 배경은 `blend_reserve_targets` 참고.
 
+12차(2026-12-02): 그 평균은 두 편향이 반대 방향일 때만 성립하므로,
+**하향 보정 금지 안전장치**를 붙였다 — 평균이 추출 목표보다 낮아지면(예: 둘 다
+과소) 평균을 버리고 추출 목표를 유지한다. 680호 비정치 Q5에서 이 경우가
+확인됐다. 11차가 개선한 쪽(실현 > 추출)은 그대로 평균하므로 성과는 유지된다.
+
 ## 문제
 
 유보 확률 상한(`core/reserve_cap.py`)은 지금까지 **관심도 티어 고정값**으로만
@@ -374,7 +379,24 @@ def realized_reserve_shares(rows: list[dict],
 # 한쪽을 정답으로 삼지 않고 산술평균을 쓴다(중립 가중 0.5). 벤치마크 수치를
 # 코드에 넣지 않는다는 원칙은 그대로다 — 보정은 실행 중에 얻은 두 값만 쓴다.
 # ---------------------------------------------------------------------------
+#
+# 12차 — 하향 보정 금지(방향 안전장치). 이 평균은 두 편향이 **반대 방향**일
+# 때만 성립한다. 11차 비정치 일반 설문(680호)에서 8보기 자산 문항은 추출
+# 7.0·실현 5.7로 **둘 다 과소**였고, 평균 6.3이 목표를 오히려 실측에서 더
+# 멀어지게 끌어내렸다(실현 5.7 → 실측과 -9.3%p, 11차 이전보다 악화). 실제
+# 값을 모르는 상태에서 두 추정의 방향을 판정할 방법은 없지만, 이 보정이
+# 막으려는 손해는 한쪽뿐이다 — 목표를 **낮추면** 유보가 실질 보기로 배분되어
+# 의견 비중이 부풀고(10차가 고친 손해), 높이면 상한이 덜 걸릴 뿐이다.
+# 그래서 적용 목표는 추출 목표 아래로 내려가지 않는다(`blend_reserve_targets`
+# 의 `allow_downgrade=False`). 실현이 추출보다 높은 문항(11차가 개선한
+# Q4·Q5류)은 평균값이 그대로 쓰이므로 11차 성과는 유지된다.
+# ---------------------------------------------------------------------------
 RESERVE_TARGET_BLEND_WEIGHT = 0.5
+
+# 12차 안전장치 기본값 — 적용 목표를 추출 목표 아래로 내리지 않는다.
+RESERVE_TARGET_ALLOW_DOWNGRADE = False
+# 부동소수 비교 여유. 이보다 작은 하락은 '유지'로 본다.
+_BLEND_EPS = 1e-12
 
 
 def blend_reserve_targets(targets: dict | None,
@@ -382,6 +404,7 @@ def blend_reserve_targets(targets: dict | None,
                           weight: float = RESERVE_TARGET_BLEND_WEIGHT,
                           low: float = RESERVE_TARGET_MIN,
                           high: float = RESERVE_TARGET_MAX,
+                          allow_downgrade: bool = RESERVE_TARGET_ALLOW_DOWNGRADE,
                           ) -> tuple[dict[str, float], dict]:
     """추출 목표와 생성 실현 유보 비중을 평균해 적용 목표를 정한다.
 
@@ -391,14 +414,22 @@ def blend_reserve_targets(targets: dict | None,
                       `realized_reserve_shares`가 돌려주는 단위 그대로.
         weight: 추출 목표 쪽 가중치(0~1). 기본 0.5(중립).
         low, high: 적용 목표 허용 범위(0~1).
+        allow_downgrade: True면 두 값의 평균을 그대로 쓴다(11차 동작).
+                         기본 False — 12차 안전장치로, 평균이 추출 목표보다
+                         낮아지면 평균을 버리고 추출 목표를 유지한다.
 
     Returns:
         (적용 목표, info)
         info = {"적용": bool, "가중": w, "추출": {qid: %}, "실현": {qid: %},
-                "보정": {qid: %}, "변화": {qid: %p}, "사유": str}
+                "보정": {qid: %}, "변화": {qid: %p},
+                "유지": {qid: %}, "차단": {qid: %p}, "사유": str}
 
     두 값 중 하나라도 없거나 0~100 범위를 벗어나면 그 문항은 추출 목표를
     그대로 쓴다(실현이 없는데 0으로 읽어 목표를 끌어내리지 않는다).
+
+    "보정"에는 평균이 실제로 적용된(추출 목표 위로 올라간) 문항만,
+    "유지"에는 안전장치가 하향 평균을 막아 추출 목표를 지킨 문항만 담는다.
+    "차단"은 막은 하락 폭(%p, 음수)이다 — 계측용이며 적용 목표에는 쓰지 않는다.
     """
     src: dict[str, float] = {}
     for k, v in (targets or {}).items():
@@ -415,13 +446,16 @@ def blend_reserve_targets(targets: dict | None,
         if 0.0 < val <= 100.0:
             real[str(k)] = val
     info: dict = {"적용": False, "가중": round(float(weight), 4),
-                  "추출": {}, "실현": {}, "보정": {}, "변화": {}, "사유": ""}
+                  "추출": {}, "실현": {}, "보정": {}, "변화": {},
+                  "유지": {}, "차단": {}, "사유": ""}
     if not src:
         info["사유"] = "추출 목표 없음"
         return {}, info
     w = min(max(float(weight), 0.0), 1.0)
+    downgrade_ok = bool(allow_downgrade)
     out: dict[str, float] = {}
     changed = 0
+    held = 0
     for qid, val in src.items():
         base = min(float(high), max(float(low), val))
         out[qid] = base
@@ -432,12 +466,26 @@ def blend_reserve_targets(targets: dict | None,
         info["실현"][qid] = round(got, 1)
         blended = (w * base + (1.0 - w) * (got / 100.0))
         blended = min(float(high), max(float(low), blended))
+        if not downgrade_ok and blended < base - _BLEND_EPS:
+            # 12차 안전장치 — 평균이 목표를 끌어내리면 추출 목표를 지킨다.
+            out[qid] = base
+            info["유지"][qid] = round(base * 100, 1)
+            info["차단"][qid] = round((blended - base) * 100.0, 1)
+            held += 1
+            continue
         out[qid] = blended
         info["보정"][qid] = round(blended * 100, 1)
         info["변화"][qid] = round((blended - base) * 100.0, 1)
         changed += 1
-    info["적용"] = changed > 0
-    info["사유"] = ("추출·실현 혼합" if changed else "실현 값 없음 — 추출 목표 유지")
+    info["적용"] = (changed + held) > 0
+    if changed and held:
+        info["사유"] = f"추출·실현 혼합 · 하향 보정 차단 {held}건"
+    elif changed:
+        info["사유"] = "추출·실현 혼합"
+    elif held:
+        info["사유"] = "하향 보정 차단 — 추출 목표 유지"
+    else:
+        info["사유"] = "실현 값 없음 — 추출 목표 유지"
     return out, info
 
 
