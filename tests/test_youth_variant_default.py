@@ -121,3 +121,26 @@ def test_default_sa_uses_scene_two_stage():
 def test_youth_prompt_for_default_matches_sa_block():
     assert youth_prompt_block(YOUTH_PROMPT_VARIANT_YOUTH_DEFAULT) == (
         YOUTH_PROMPT_BLOCKS["SA"])
+
+
+# ---------------------------------------------------------------------------
+# 4) 표준 경로 문구 (이슈 #95) — 기본값일 때 실험 용어를 노출하지 않는다
+# ---------------------------------------------------------------------------
+def test_standard_label_is_defined_and_distinct():
+    from config import YOUTH_PROMPT_STANDARD_LABEL
+
+    assert YOUTH_PROMPT_STANDARD_LABEL.strip()
+    # 실험 조 라벨(기술 이름)과 섞이지 않는다.
+    assert YOUTH_PROMPT_STANDARD_LABEL != YOUTH_PROMPT_VARIANTS["SA"]
+    assert "A/B" not in YOUTH_PROMPT_STANDARD_LABEL
+
+
+def test_step4_caption_uses_standard_label_for_default():
+    """기본값이면 '청소년 표준 보정', 명시 조면 '실험 — A/B 실행 전용'."""
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "app.py").read_text(
+        encoding="utf-8")
+    assert "YOUTH_PROMPT_STANDARD_LABEL" in src
+    assert "청소년 표준 보정: " in src
+    assert "(실험 — A/B 실행 전용)" in src
