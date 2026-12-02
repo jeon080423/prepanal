@@ -256,7 +256,12 @@ def test_generate_responses_nemotron_has_interest_column(q_holdout):
     assert "프로필_정치 관심도" in df.columns
     assert set(df["프로필_정치 관심도"].unique()) <= set(LEVELS)
     assert seen["prompts"], "스텁이 프롬프트를 받지 못함"
-    assert all("[정치 관심도]" in p for p in seen["prompts"])
+    # 9차(#70): 문항별 유보 목표 추출 프롬프트는 **응답자 없이** 모집단
+    # 분포만 묻는다 — 페르소나 프롬프트가 아니므로 관심도 줄이 없는 게 맞다.
+    persona_prompts = [p for p in seen["prompts"]
+                       if "[문항별 유보 목표 추정]" not in p]
+    assert persona_prompts, "페르소나 프롬프트가 한 건도 없음"
+    assert all("[정치 관심도]" in p for p in persona_prompts)
 
 
 def test_same_seed_same_interest_assignment(q_holdout):

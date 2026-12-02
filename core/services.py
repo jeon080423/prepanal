@@ -31,7 +31,8 @@ from .cross_quota import (CROSS_QUOTA, IDEOLOGY_LEVELS, IDEOLOGY_SOURCE,
                           INTEREST_LEVELS, JOINT_SOURCE)
 # 진단·표시 헬퍼 (PR 4차 ③의 format_execution_summary). 알파벳 순서를 지켜
 # 다른 PR의 같은 구역 import 삽입과 충돌하지 않게 한다.
-from .diagnostics import (format_execution_summary, format_political_block)
+from .diagnostics import (format_execution_summary, format_political_block,
+                          format_reserve_target)
 from .persona import (attach_political_axes, load_nemotron_extract,
                       sample_nemotron_personas, sample_persona,
                       sample_political_axes_pair, sample_political_interest)
@@ -40,7 +41,9 @@ from .political_block import (detect_political_roles, has_political_cells,
                               summarize_political_block)
 from .question_types import get_question_type
 from .reserve_cap import summarize_cap_log
-from .strategies import (GenerationContext, get_strategy, select_strategy)
+from .reserve_target import realized_reserve_shares
+from .strategies import (GenerationContext, estimate_reserve_targets,
+                         get_strategy, select_strategy)
 from .youth_persona import (sample_youth_personas, youth_persona_to_text,
                             youth_profile_columns)
 from .youth_prompt import (is_scene_variant, normalize_youth_prompt_variant,
@@ -1146,6 +1149,24 @@ class GenerationService:
             strategy = self._select_strategy(q, ctx)
             groups.setdefault(strategy.name, []).append(q)
 
+        # 9차 — 문항별 유보 목표(무페르소나 별도 추출 2회).
+        # 배치 루프 전에 한 번만 정하고 ctx에 실어 둔다: 상한 배선이 배치마다
+        # 부르는 `_apply_cap_for_respondent`가 이 목표를 읽는다. 프롬프트가
+        # 문항 목록만의 결정적 함수라 캐시 키도 고정 — 재개 재생성 시 재호출
+        # 없이 replay_cache로 재현된다. 추출이 실패해도 실행은 계속된다
+        # (빈 목표 → 기존 티어 고정 상한 그대로).
+        _rt_targets: dict[str, float] = {}
+        _rt_info: dict = {}
+        if not is_youth:
+            try:
+                _rt_targets, _rt_info = estimate_reserve_targets(ctx, questions)
+            except Exception as e:      # 목표 추출 실패로 실행을 죽이지 않는다
+                _rt_targets, _rt_info = {}, {
+                    "적용": False,
+                    "사유": f"추출 예외: {str(e) or type(e).__name__}"[:200]}
+        ctx.reserve_targets = _rt_targets
+        ctx.reserve_target_info = _rt_info
+
         # 추정 확률 계측 누적기 (워커 C): fresh 배치의 델타만 합산한다.
         # 재개로 다시 실행되는 완료 배치는 행을 버리므로 추정치도
         # 합산하지 않는다 (이중 집계 방지). 재시도 횟수는 실행된
@@ -1396,6 +1417,17 @@ class GenerationService:
         _cap_log = getattr(ctx, "cap_log", None) or []
         if _cap_log:
             self.last_estimation["상한 적용"] = summarize_cap_log(_cap_log)
+        # 9차: 문항별 유보 목표 + 실현 유보 비중 (목표 대비 얼마나 눌렸는지
+        # 화면·엑셀 메타에서 바로 보게 한다). 실현은 응답 행 집계다 —
+        # 응답을 고치거나 버리지 않는다.
+        _rt_info = getattr(ctx, "reserve_target_info", None)
+        if isinstance(_rt_info, dict) and _rt_info.get("적용"):
+            _rt_log = dict(_rt_info)
+            try:
+                _rt_log["실현"] = realized_reserve_shares(rows, questions)
+            except Exception:
+                _rt_log["실현"] = {}
+            self.last_estimation["유보 목표"] = _rt_log
         # 4차 ①-A: 정당 지지 문항의 셀 단위 군소정당 상한 계측.
         # 정당 문항이 없는 프로젝트(680·일반 조사)는 트래커가 없어 키를 넣지 않는다.
         _party_balancers = getattr(ctx, "party_balancers", None) or {}
@@ -1436,7 +1468,10 @@ class GenerationService:
         if _party_balancers:
             self.last_gen_meta["군소 상한"] = format_party_balance(
                 self.last_estimation.get("군소 상한"))
-        # 4차 ①-B: 정치 블록 표 사용/폴백을 생성 기록에 한 줄로 남긴다
+        # 9차: 문항별 유보 목표/실현을 생성 기록에도 한 줄로 남긴다.
+        _rt_meta = self.last_estimation.get("유보 목표")
+        if isinstance(_rt_meta, dict) and _rt_meta.get("적용"):
+            self.last_gen_meta["유보 목표"] = format_reserve_target(_rt_meta)        # 4차 ①-B: 정치 블록 표 사용/폴백을 생성 기록에 한 줄로 남긴다
         # (5단계 metric은 문대리 1~3줄 — format_political_block).
         if isinstance(_block_log, dict) and _block_log:
             self.last_gen_meta["정치 블록 표"] = format_political_block(
