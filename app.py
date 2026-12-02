@@ -2093,7 +2093,8 @@ def _scroll_to_landing_section(section_id: str | None) -> None:
 
     화면 전환 직후에는 아래쪽 블록이 아직 붙는 중이라, 한 번 스크롤하고 끝내면
     문서 높이가 늘어나 목표 구역이 화면 위로 밀린다(실측: 요금제 부근에 멈춤).
-    그래서 문서 높이가 두 번 연속 그대로일 때까지(최대 5초) 다시 스크롤한다.
+    그래서 약 3초 동안 125ms 간격으로 계속 그 구역을 다시 맞춘다(본문 렌더가
+    끝난 뒤의 마지막 위치가 남는다).
 
     스크롤한 뒤 주소에서 `section`을 지운다 — 남겨 두면 새로고침·재실행마다
     다시 그 구역으로 튀어 사용자가 위로 올라갈 수 없다.
@@ -2106,8 +2107,6 @@ def _scroll_to_landing_section(section_id: str | None) -> None:
   var id = __ID__;
   var doc = window.parent.document;
   var tries = 0;
-  var lastHeight = -1;
-  var stable = 0;
 
   function strip(win) {
     try {
@@ -2124,20 +2123,12 @@ def _scroll_to_landing_section(section_id: str | None) -> None:
     if (el) {
       el.scrollIntoView({behavior: 'auto', block: 'start'});
     }
-    var height = doc.body ? doc.body.scrollHeight : 0;
-    if (height === lastHeight) {
-      stable += 1;
-    } else {
-      stable = 0;
-      lastHeight = height;
-    }
     tries += 1;
-    if (el && stable >= 2) {
+    if (tries > 24) {          // 125ms * 24 = 약 3초
       strip(window.parent);
       strip(window.top);
       return;
     }
-    if (tries > 40) { return; }   // 125ms * 40 = 약 5초
     setTimeout(step, 125);
   }
 
