@@ -819,8 +819,6 @@ def _render_product_page():
         st.session_state["show_benchmark"] = True
         st.query_params.clear()
         st.rerun()
-    # '기능·요금제·문의' 클릭을 잡아 랜딩 구역으로 이동 (#86).
-    _bind_landing_section_links()
     st.divider()
     # 모델 상세 설명 (이론적 배경 본문 재사용)
     _render_theory_content()
@@ -1946,7 +1944,7 @@ def _render_site_nav(active_page: str = "landing"):
     on_product = active_page == "product"
 
     def _nav_item(label: str, href: str, active: bool = False, last: bool = False,
-                  section: str | None = None) -> str:
+                  section: str | None = None, page: str | None = None) -> str:
         style = (
             f"color:{'#176F68' if active else '#5A6E6B'};"
             f" font-weight:{'700' if active else '400'}; text-decoration:none;"
@@ -1956,6 +1954,9 @@ def _render_site_nav(active_page: str = "landing"):
         # data-pp-section — 대표성 페이지에서 클릭을 컴포넌트가 잡아 랜딩 구역으로
         # 이동시키는 표식(#86). 랜딩의 `#hash` 링크는 표식 없이 브라우저가 처리한다.
         data = f' data-pp-section="{section}"' if section else ""
+        if page:
+            data += f' data-pp-page="{page}"'
+
         attr = "" if active else f' href="{href}"{data}'
         return f'<{tag}{attr} style="{style}">{label}</{tag}>'
 
@@ -1966,7 +1967,8 @@ def _render_site_nav(active_page: str = "landing"):
             '<span style="font-size:22px; font-weight:800; color:#176F68; letter-spacing:-0.02em;">MetriX</span>'
             '<span style="font-size:18px; font-weight:800; color:#176F68;">PrePanel</span>'
             '<span style="font-size:14px;">'
-            + _nav_item("대표성", "?page=product", active=on_product)
+            + _nav_item("대표성", "?page=product", active=on_product,
+                        page="product")
             + _nav_item("기능", _nav_section_href("pp-how", on_product),
                         section="pp-how" if on_product else None)
             + _nav_item("요금제", _nav_section_href("pp-pricing", on_product),
@@ -1991,33 +1993,82 @@ def _render_site_nav(active_page: str = "landing"):
                 st.rerun()
         elif st.button("로그인", key=f"site_nav_login_{active_page}", use_container_width=True):
             _enter_app()
+    # 메뉴 링크 클릭을 받는 숨김 버튼과 배선 (#86) — 두 페이지 모두에 둔다
+    # (대표성 링크·섹션 링크가 양쪽에 다 있으므로).
+    _nav_triggers()
+    _bind_landing_section_links()
+
+
+# 상단 메뉴 항목 → 숨김 트리거 위젯 key. 링크 클릭을 Streamlit 이벤트로 잇는다 (#86).
+NAV_TRIGGER_KEYS = {
+    "product": "navtrig_product",
+    **{section: f"navtrig_{section.replace('-', '_')}" for section in LANDING_SECTIONS},
+}
+
+
+def _nav_triggers() -> None:
+    """상단 메뉴 앵커의 클릭을 받는 숨김 버튼과 그 배선 (#86).
+
+    왜 필요한가: Streamlit 앱은 sandbox iframe 안에서 돌고, 마크다운 앵커의
+    `?section=`·`?page=` 이동이 실행되지 않는다(실측: 클릭해도 주소·화면
+    무변화 — 해시 `#`는 같은 문서라 정상). 그렇다고 메뉴를 버튼으로 바꾸면
+    랜딩과 대표성 페이지의 상단 모양이 달라진다. 그래서 보이는 것은 지금의
+    HTML 링크 그대로 두고, 화면 밖(1px)에 Streamlit 버튼을 하나씩 두어
+    컴포넌트가 링크 클릭을 그 버튼의 클릭으로 넘긴다. 버튼이 세션 상태를
+    바꾸고 rerun하므로 이후는 앱의 정상 경로다.
+    """
+    st.markdown(
+        "<style>"
+        + "".join(
+            f".st-key-{key} {{ position:absolute; left:-9999px; top:auto;"
+            " width:1px; height:1px; overflow:hidden; }}"
+            for key in NAV_TRIGGER_KEYS.values()
+        )
+        + "</style>",
+        unsafe_allow_html=True,
+    )
+    for target, key in NAV_TRIGGER_KEYS.items():
+        with st.container(key=key):
+            if st.button("menu", key=f"{key}_btn"):
+                # 주소에 남은 ?page=·?section= 이 이 이동을 덮지 않게 지운다.
+                st.query_params.clear()
+                if target == "product":
+                    st.session_state["show_landing"] = False
+                    st.session_state["show_benchmark"] = False
+                    st.session_state["show_product"] = True
+                else:
+                    st.session_state["show_product"] = False
+                    st.session_state["show_benchmark"] = False
+                    st.session_state["show_landing"] = True
+                    st.session_state["landing_scroll_target"] = target
+                st.rerun()
 
 
 def _bind_landing_section_links() -> None:
-    """대표성 페이지의 '기능·요금제·문의' 클릭을 랜딩 구역 이동으로 잇는다 (#86).
+    """상단 메뉴 링크 클릭을 숨김 트리거 버튼 클릭으로 넘긴다 (#86).
 
-    Streamlit 앱은 iframe 안에서 도는데, 마크다운으로 그린 앵커의 `?section=`
-    이동은 이 환경에서 실행되지 않는다(실측: 클릭해도 주소·화면 무변화 —
-    `?page=product` 링크도 같다). 그래서 링크에 `data-pp-section` 표식을 달고,
-    컴포넌트에서 클릭을 잡아 부모 앱 프레임을 `?section=` 주소로 직접 옮긴다.
-    랜딩 안의 `#hash` 링크는 브라우저가 같은 문서에서 처리하므로 배선하지 않는다.
+    `data-pp-section`(기능·요금제·문의)·`data-pp-page`(대표성) 표식이 붙은
+    링크를 찾아, 클릭 시 기본 이동을 막고 해당 트리거 버튼을 대신 누른다.
     """
+    mapping = {"page:product": NAV_TRIGGER_KEYS["product"]}
+    for section in LANDING_SECTIONS:
+        mapping[f"section:{section}"] = NAV_TRIGGER_KEYS[section]
     components.html(
         "<script>\n"
         "(function() {\n"
+        f"  var mapping = {json.dumps(mapping)};\n"
         "  var doc = window.parent.document;\n"
-        "  var links = doc.querySelectorAll('a[data-pp-section]');\n"
+        "  var links = doc.querySelectorAll('a[data-pp-section],a[data-pp-page]');\n"
         "  for (var i = 0; i < links.length; i++) {\n"
         "    var a = links[i];\n"
         "    if (a.dataset.ppBound) { continue; }\n"
         "    a.dataset.ppBound = '1';\n"
+        "    var target = a.dataset.ppSection ? ('section:' + a.dataset.ppSection)\n"
+        "                                     : ('page:' + a.dataset.ppPage);\n"
         "    a.addEventListener('click', function(ev) {\n"
         "      ev.preventDefault();\n"
-        "      var id = this.getAttribute('data-pp-section');\n"
-        "      // 앱 프레임(부모)을 직접 옮긴다. 상대 '?section=' 은 앱 프레임의\n"
-        "      // '/~/+/' 경로에 붙어 실행되지 않아, 앱이 서빙되는 최상위 경로를 쓴다.\n"
-        "      var base = window.top.location.origin + window.top.location.pathname;\n"
-        "      window.parent.location.href = base + '?section=' + encodeURIComponent(id);\n"
+        "      var btn = doc.querySelector('.st-key-' + mapping[target] + ' button');\n"
+        "      if (btn) { btn.click(); }\n"
         "    });\n"
         "  }\n"
         "})();\n"
@@ -2406,7 +2457,12 @@ def _render_landing():
         ):
             _enter_app()
     # 대표성 페이지의 '기능·요금제·문의'로 들어온 경우 그 구역으로 스크롤 (#86).
-    _scroll_to_landing_section(_resolve_landing_section(st.query_params.get("section")))
+    # 숨김 트리거 버튼이 세션에 남긴 목표(같은 세션 이동)와 ?section= 주소
+    # 진입(새 탭·새로고침)을 모두 받는다.
+    _scroll_target = st.session_state.pop("landing_scroll_target", None)
+    if _scroll_target not in LANDING_SECTIONS:
+        _scroll_target = _resolve_landing_section(st.query_params.get("section"))
+    _scroll_to_landing_section(_scroll_target)
     st.divider()
     st.caption("© 2026 MetriX · 페르소나: Nemotron-Personas-Korea (NVIDIA, CC BY 4.0)")
     st.caption(

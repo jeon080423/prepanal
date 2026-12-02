@@ -61,13 +61,24 @@ def test_page_titles_follow_menu_name():
     assert '"← 모델 대표성"' not in src
 
 
-def test_product_nav_links_carry_binding_marker():
-    """대표성 페이지 앵커는 클릭 바인딩 표식(data-pp-section)을 달고,
-    페이지 끝에서 바인딩 컴포넌트가 호출된다 (#86 후속)."""
+def test_nav_links_carry_binding_markers():
+    """메뉴 앵커가 클릭 바인딩 표식을 달고, 배선·트리거가 상단 네비에서 불린다.
+
+    앱이 sandbox iframe 안에서 돌아 `?section=`·`?page=` 앵커 이동이 실행되지
+    않으므로(#86 실측), 링크 클릭을 숨김 트리거 버튼 클릭으로 넘긴다.
+    """
     src = APP_PATH.read_text(encoding="utf-8")
     assert 'data-pp-section="{section}"' in src
-    assert "_bind_landing_section_links()" in src
-    # 바인딩 호출은 대표성 페이지 함수 안에 있어야 한다.
-    product_body = src.split("def _render_product_page():", 1)[1]
-    assert "_bind_landing_section_links()" in product_body.split(
-        "def _render_benchmark_page(", 1)[0]
+    assert 'data-pp-page="{page}"' in src
+    # 배선·트리거는 두 페이지가 함께 쓰는 상단 네비 함수 안에 있어야 한다.
+    nav_body = src.split("def _render_site_nav(", 1)[1].split(
+        "def _scroll_to_landing_section(", 1)[0]
+    assert "_nav_triggers()" in nav_body
+    assert "_bind_landing_section_links()" in nav_body
+
+
+def test_trigger_targets_cover_product_and_sections():
+    from app import LANDING_SECTIONS, NAV_TRIGGER_KEYS
+
+    assert set(NAV_TRIGGER_KEYS) == {"product", *LANDING_SECTIONS}
+    assert len(set(NAV_TRIGGER_KEYS.values())) == len(NAV_TRIGGER_KEYS)
