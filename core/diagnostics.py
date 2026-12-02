@@ -607,6 +607,19 @@ def format_cap_summary(summary: dict | None) -> str:
     return text
 
 
+def _pct_pairs(vals) -> str:
+    """{문항 id: %} → "Q1 7.0/Q3 8.0" (표시 전용)."""
+    if not isinstance(vals, dict) or not vals:
+        return ""
+    parts = []
+    for qid, val in vals.items():
+        try:
+            parts.append(f"{qid} {float(val):.1f}")
+        except (TypeError, ValueError):
+            continue
+    return "/".join(parts)
+
+
 def format_reserve_target(info: dict | None) -> str:
     """문항별 유보 목표/실현 요약 → 5단계 표시용 한 줄 (표시 전용 순수 함수).
 
@@ -614,24 +627,15 @@ def format_reserve_target(info: dict | None) -> str:
     덧붙인 것)를 받는다. 목표와 실현을 나란히 두어, 목표가 의도대로
     작동했는지 화면에서 바로 보게 한다.
 
-    예: "목표 5문항 · Q1 8.4/Q3 12.0/Q4 21.0 (%) · 실현 Q1 8.7/Q3 11.3 ·
-         별도 추출 2회 · 최대 불일치 2.0%p"
+    예: "목표 5문항 · Q1 8.4/Q3 12.0/Q4 21.0 (%) · 보정 Q1 9.8/Q3 14.2 (%) ·
+         실현 Q1 9.8/Q3 14.2 (%) · 별도 추출 2회 · 최대 불일치 2.0%p"
     """
     info = info or {}
     if not info.get("적용"):
         return f"유보 목표 미적용({info.get('사유') or '대상 없음'})"
 
     def _pairs(key: str) -> str:
-        vals = info.get(key) or {}
-        if not isinstance(vals, dict) or not vals:
-            return ""
-        parts = []
-        for qid, val in vals.items():
-            try:
-                parts.append(f"{qid} {float(val):.1f}")
-            except (TypeError, ValueError):
-                continue
-        return "/".join(parts)
+        return _pct_pairs(info.get(key))
 
     targets = _pairs("목표")
     realized = _pairs("실현")
@@ -639,6 +643,12 @@ def format_reserve_target(info: dict | None) -> str:
     text = f"목표 {count}문항"
     if targets:
         text += f" · {targets} (%)"
+    # 11차: 배분에 실제로 쓰는 보정 목표(추출 ↔ 실현 평균).
+    blend = info.get("보정") or {}
+    if isinstance(blend, dict) and blend.get("적용"):
+        adjusted = _pct_pairs(blend.get("보정"))
+        if adjusted:
+            text += f" · 보정 {adjusted} (%)"
     if realized:
         text += f" · 실현 {realized} (%)"
     calls = info.get("호출")

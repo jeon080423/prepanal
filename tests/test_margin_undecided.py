@@ -22,7 +22,8 @@ import json
 import pytest
 
 from core import political_block as pb
-from core.political_block import (CELL_LABELS, blend_undecided_margin,
+from core.political_block import (CELL_LABELS, UNDECIDED_BLEND_WEIGHT,
+                                  blend_undecided_margin,
                                   build_margin_prompt, cell_weighted_party,
                                   detect_political_roles,
                                   reconcile_party_margin)
@@ -111,9 +112,14 @@ class TestBlendUndecided:
         assert info["적용됨"] is True
         assert info["별도 추출"] == pytest.approx(0.10, abs=1e-4)
         assert info["표 셀가중"] == pytest.approx(0.30, abs=1e-4)
-        assert out[NONE_OPT] == pytest.approx(0.20, abs=1e-4)
+        # 11차: 가중은 상수가 정한다(추출 0.25 · 표 0.75).
+        expected = (UNDECIDED_BLEND_WEIGHT * 0.10
+                    + (1.0 - UNDECIDED_BLEND_WEIGHT) * 0.30)
+        assert out[NONE_OPT] == pytest.approx(expected, abs=1e-4)
+        assert UNDECIDED_BLEND_WEIGHT <= 0.5      # 표 셀가중 쪽에 무게
         assert sum(out.values()) == pytest.approx(1.0)
-        assert info["변화(%p)"] == pytest.approx(10.0, abs=0.1)
+        assert info["변화(%p)"] == pytest.approx((expected - 0.10) * 100,
+                                                abs=0.1)
 
     def test_party_options_keep_relative_structure(self):
         target = self._dist(0.10)
@@ -141,7 +147,9 @@ class TestBlendUndecided:
         out, info = blend_undecided_margin(target, table)
         assert info["무당 보기"] == ["지지하는 정당 없다", "잘 모르겠다"]
         total = out["지지하는 정당 없다"] + out["잘 모르겠다"]
-        assert total == pytest.approx((0.30 + 0.60) / 2, abs=1e-4)
+        expected = (UNDECIDED_BLEND_WEIGHT * 0.30
+                    + (1.0 - UNDECIDED_BLEND_WEIGHT) * 0.60)
+        assert total == pytest.approx(expected, abs=1e-4)
         assert out["지지하는 정당 없다"] / out["잘 모르겠다"] == pytest.approx(2.0)
 
     def test_no_undecided_option_is_noop(self):
