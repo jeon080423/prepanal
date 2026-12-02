@@ -194,6 +194,8 @@ from core import (QUESTION_TYPE_REGISTRY, PROVIDER_REGISTRY, ExportService, Gene
                   HybridProjectStore,
                   load_nemotron_extract, nemotron_default_quotas)
 from core.diagnostics import format_fallback_warning, model_switched
+from core.macro_context import build as build_macro_context
+from core.macro_context import summarize_macro_context
 from core.party_balance import format_party_balance
 from core.youth_anchor import format_youth_direction, youth_direction_report
 from core.youth_persona import default_youth_dims, validate_youth_dims
@@ -3649,6 +3651,34 @@ def step4():
             "청소년 모드로 생성합니다 — 정치 축·유보 상한·앵커 조건부 추출 "
             "없이 구조화 프로필만 씁니다. 내부 검증 전용입니다."
         )
+    # 거시·주택시장 맥락 (13차) — 주거·자산 키워드가 2개 이상인 문항에서만
+    # 분포추출 프롬프트 앞에 사실 블록이 붙는다. 조사 기준월을 비우면 이번 달
+    # 기준 최신 스냅샷을 쓴다(과거 조사를 재현할 때는 그 조사 월을 적는다).
+    _macro_enabled, _macro_month = True, None
+    if _respondent_mode != "youth":
+        with st.container(border=True):
+            st.markdown("**거시·주택시장 지표 참고**")
+            _macro_on = st.checkbox(
+                "주거·자산 문항에 공표 지표(기준금리·주택매매·전세)를 참고합니다",
+                value=bool(store.get("macro_enabled") is not False),
+                key="macro_enabled_cb",
+            )
+            _macro_month_raw = st.text_input(
+                "조사 기준월 (YYYY-MM, 비우면 이번 달)",
+                value=str(store.get("macro_survey_month") or ""),
+                key="macro_month_input",
+            )
+            _macro_month = (_macro_month_raw or "").strip() or None
+            store.set("macro_enabled", bool(_macro_on))
+            store.set("macro_survey_month", _macro_month)
+            _macro_enabled = bool(_macro_on)
+            _macro_preview = build_macro_context(
+                store.get("questions"),
+                survey_month=_macro_month,
+                enabled=_macro_enabled,
+            )
+            st.caption(summarize_macro_context(_macro_preview))
+
     # 청소년 프롬프트 변형 (#32·#62): 라이브 A/B는 ?ypv=off|A|B|C|SA|S 쿼리
     # 파라미터로 조를 고른다. 파라미터가 없으면 청소년 모드는 SA(v8 2단계),
     # 성인 모드는 off다.
@@ -3818,6 +3848,8 @@ def step4():
                     seed=_seed,
                     checkpoint=_resume_cp if _resume_ok else None,
                     checkpoint_cb=_save_checkpoint_durable,
+                    macro_enabled=_macro_enabled,
+                    macro_survey_month=_macro_month,
                 )
                 store.set("results_df", df)
                 prov = get_provider(provider)
