@@ -82,3 +82,10 @@ def test_trigger_targets_cover_product_and_sections():
 
     assert set(NAV_TRIGGER_KEYS) == {"product", *LANDING_SECTIONS}
     assert len(set(NAV_TRIGGER_KEYS.values())) == len(NAV_TRIGGER_KEYS)
+
+
+def test_hidden_trigger_css_has_no_stray_brace():
+    """숨김 트리거 CSS가 유효해야 한다 — 여분 `}}`가 뒤 규칙을 깨뜨렸다(#103)."""
+    src = APP_PATH.read_text(encoding="utf-8")
+    assert "overflow:hidden; }}" not in src
+    assert "overflow:hidden; }" in src
