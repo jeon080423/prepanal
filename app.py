@@ -2024,7 +2024,7 @@ def _nav_triggers() -> None:
         "<style>"
         + "".join(
             f".st-key-{key} {{ position:absolute; left:-9999px; top:auto;"
-            " width:1px; height:1px; overflow:hidden; }}"
+            " width:1px; height:1px; overflow:hidden; }"
             for key in NAV_TRIGGER_KEYS.values()
         )
         + "</style>",
