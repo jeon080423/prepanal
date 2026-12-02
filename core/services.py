@@ -1874,7 +1874,7 @@ def report_highlights(df: pd.DataFrame, questions: list[dict] | None,
     if spread:
         low, high = spread[2]
         out.append(
-            f"{spread[0]} '{spread[1]}'은(는) "
+            f"{spread[0]}의 '{spread[1]}' 응답은 "
             f"{dimension.replace('프로필_', '')}별 {low:.1f}~{high:.1f}% "
             f"(격차 {spread[3]:.1f}%p)로 가장 크게 갈립니다.")
 
