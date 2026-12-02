@@ -59,3 +59,15 @@ def test_page_titles_follow_menu_name():
     assert "PrePanel 모델 대표성</div>" not in src
     assert '"← 대표성"' in src
     assert '"← 모델 대표성"' not in src
+
+
+def test_product_nav_links_carry_binding_marker():
+    """대표성 페이지 앵커는 클릭 바인딩 표식(data-pp-section)을 달고,
+    페이지 끝에서 바인딩 컴포넌트가 호출된다 (#86 후속)."""
+    src = APP_PATH.read_text(encoding="utf-8")
+    assert 'data-pp-section="{section}"' in src
+    assert "_bind_landing_section_links()" in src
+    # 바인딩 호출은 대표성 페이지 함수 안에 있어야 한다.
+    product_body = src.split("def _render_product_page():", 1)[1]
+    assert "_bind_landing_section_links()" in product_body.split(
+        "def _render_benchmark_page(", 1)[0]
