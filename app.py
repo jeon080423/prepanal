@@ -2058,6 +2058,12 @@ def _bind_landing_section_links() -> None:
         "(function() {\n"
         f"  var mapping = {json.dumps(mapping)};\n"
         "  var doc = window.parent.document;\n"
+        "  // 화면 밖 트리거 버튼은 키보드·스크린리더 대상에서 뺀다.\n"
+        "  var trig = doc.querySelectorAll('[class*=\"st-key-navtrig_\"] button');\n"
+        "  for (var t = 0; t < trig.length; t++) {\n"
+        "    trig[t].setAttribute('tabindex', '-1');\n"
+        "    trig[t].setAttribute('aria-hidden', 'true');\n"
+        "  }\n"
         "  var links = doc.querySelectorAll('a[data-pp-section],a[data-pp-page]');\n"
         "  for (var i = 0; i < links.length; i++) {\n"
         "    var a = links[i];\n"
@@ -2078,49 +2084,68 @@ def _bind_landing_section_links() -> None:
 
 
 def _scroll_to_landing_section(section_id: str | None) -> None:
-    """`?section=`으로 들어온 랜딩 요청을 그 구역으로 스크롤한다 (#86).
+    """`?section=`·숨김 트리거로 들어온 랜딩 요청을 그 구역으로 스크롤한다 (#86).
 
     Streamlit은 본문을 비동기로 그리므로 URL 해시만으로는 로드 직후 스크롤이
     걸리지 않는다(실측: `/#pp-how`로 열어도 히어로가 맨 위). 이 함수는 랜딩
     본문이 다 그려진 뒤(본문 끝에서 호출) 컴포넌트 iframe에서 부모 문서의
-    요소를 찾아 `scrollIntoView`를 부른다. 요소가 아직 없으면 잠깐 재시도한다.
+    요소를 찾아 `scrollIntoView`를 부른다.
+
+    화면 전환 직후에는 아래쪽 블록이 아직 붙는 중이라, 한 번 스크롤하고 끝내면
+    문서 높이가 늘어나 목표 구역이 화면 위로 밀린다(실측: 요금제 부근에 멈춤).
+    그래서 문서 높이가 두 번 연속 그대로일 때까지(최대 5초) 다시 스크롤한다.
 
     스크롤한 뒤 주소에서 `section`을 지운다 — 남겨 두면 새로고침·재실행마다
     다시 그 구역으로 튀어 사용자가 위로 올라갈 수 없다.
     """
     if not section_id:
         return
-    components.html(
-        "<script>\n"
-        "(function() {\n"
-        f"  var id = {section_id!r};\n"
-        "  var doc = window.parent.document;\n"
-        "  var tries = 0;\n"
-        "  function go() {\n"
-        "    var el = doc.getElementById(id);\n"
-        "    if (!el) {\n"
-        "      if (tries++ < 20) { setTimeout(go, 150); }\n"
-        "      return;\n"
-        "    }\n"
-        "    el.scrollIntoView({behavior: 'smooth', block: 'start'});\n"
-        "    // 주소에서 section을 지운다 — 앱 프레임과 주소창(최상위) 둘 다.\n"
-        "    function strip(win) {\n"
-        "      try {\n"
-        "        var u = new URL(win.location.href);\n"
-        "        if (u.searchParams.has('section')) {\n"
-        "          u.searchParams.delete('section');\n"
-        "          win.history.replaceState(null, '', u.pathname + u.search + u.hash);\n"
-        "        }\n"
-        "      } catch (e) {}\n"
-        "    }\n"
-        "    strip(window.parent);\n"
-        "    strip(window.top);\n"
-        "  }\n"
-        "  setTimeout(go, 60);\n"
-        "})();\n"
-        "</script>",
-        height=0,
-    )
+    script = """
+<script>
+(function() {
+  var id = __ID__;
+  var doc = window.parent.document;
+  var tries = 0;
+  var lastHeight = -1;
+  var stable = 0;
+
+  function strip(win) {
+    try {
+      var u = new URL(win.location.href);
+      if (u.searchParams.has('section')) {
+        u.searchParams.delete('section');
+        win.history.replaceState(null, '', u.pathname + u.search + u.hash);
+      }
+    } catch (e) {}
+  }
+
+  function step() {
+    var el = doc.getElementById(id);
+    if (el) {
+      el.scrollIntoView({behavior: 'auto', block: 'start'});
+    }
+    var height = doc.body ? doc.body.scrollHeight : 0;
+    if (height === lastHeight) {
+      stable += 1;
+    } else {
+      stable = 0;
+      lastHeight = height;
+    }
+    tries += 1;
+    if (el && stable >= 2) {
+      strip(window.parent);
+      strip(window.top);
+      return;
+    }
+    if (tries > 40) { return; }   // 125ms * 40 = 약 5초
+    setTimeout(step, 125);
+  }
+
+  setTimeout(step, 60);
+})();
+</script>
+"""
+    components.html(script.replace("__ID__", repr(section_id)), height=0)
 
 
 def _render_landing():

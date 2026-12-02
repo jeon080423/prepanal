@@ -4,6 +4,12 @@
 
 ## 2026-12-02
 
+- **섹션 이동 스크롤 안정화 — 문서 높이가 멈춘 뒤 목표 구역으로 (2026-12-02, 이슈 #86 후속)**
+  - 라이브 확인: 숨김 트리거가 작동해 대표성 → 기능 클릭 시 랜딩으로 전환됐지만, 랜딩이 아래쪽에서 계속 그려지는 동안 한 번만 스크롤해 **요금제 부근에 멈췄다**.
+  - `_scroll_to_landing_section`: 125ms 간격으로 문서 높이를 보며 두 번 연속 같아질 때까지(최대 5초) `scrollIntoView`를 다시 부른다. 주소 `section` 정리는 마지막에 한 번.
+  - `_bind_landing_section_links`: 화면 밖 트리거 버튼에 `tabindex=-1`·`aria-hidden`을 걸어 키보드·스크린리더 대상에서 뺀다.
+  - 테스트: 전체 `python3 -m pytest -q` → **1111 passed, 1 failed**(base와 동일한 `test_nemotron`).
+
 - **대표성 메뉴 이동을 숨김 트리거 버튼으로 배선 — sandbox iframe에서 앵커 이동 불가 (2026-12-02, 이슈 #86·#88 후속)**
   - 실측 결론: Streamlit 앱이 sandbox iframe에서 돌아 마크다운 앵커의 `?section=`·`?page=` 이동이 **실행되지 않는다**(클릭해도 주소·화면 무변화). 부모 프레임 이동을 JS로 시도해도 sandbox가 막는다. 해시 `#`만 같은 문서 이동이라 동작한다.
   - `app.py`: 보이는 상단 메뉴(HTML 링크)는 그대로 두고, **화면 밖 1px 숨김 Streamlit 버튼**(`_nav_triggers`, `NAV_TRIGGER_KEYS` = product + 섹션 3개)을 상단 네비에 둔다. `_bind_landing_section_links()`가 부모 문서의 `a[data-pp-section]`·`a[data-pp-page]` 클릭을 잡아 해당 숨김 버튼을 대신 누른다(Streamlit 이벤트 → rerun → 정상 상태 전환).
