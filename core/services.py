@@ -41,6 +41,7 @@ from .persona import (attach_political_axes, load_nemotron_extract,
 from .party_balance import (format_party_balance, summarize_party_balance)
 from .political_block import (detect_political_roles, has_political_cells,
                               summarize_political_block)
+from .question_profile import policy_evaluation_qids
 from .question_types import get_question_type
 from .reserve_cap import summarize_cap_log
 from .reserve_alloc import allocate_reserve, format_reserve_alloc
@@ -1409,8 +1410,16 @@ class GenerationService:
         _rt_blend: dict = {}
         if _rt_targets and rows:
             try:
+                # 14차 — 정책 평가 문항은 적용 목표를 생성 실현 아래로 내리지
+                # 않는다(과소 추출된 목표로 유보를 깎지 않음). 판별 실패는
+                # 빈 목록이라 기존 동작 그대로다.
+                try:
+                    _rt_hold = policy_evaluation_qids(questions)
+                except Exception:
+                    _rt_hold = []
                 _blended, _rt_blend = blend_reserve_targets(
-                    _rt_targets, realized_reserve_shares(rows, questions))
+                    _rt_targets, realized_reserve_shares(rows, questions),
+                    hold_realized_qids=_rt_hold)
                 if _rt_blend.get("적용") and _blended:
                     _rt_applied = _blended
             except Exception as e:      # 보정 실패로 실행을 죽이지 않는다

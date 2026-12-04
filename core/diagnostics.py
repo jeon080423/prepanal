@@ -654,6 +654,10 @@ def format_reserve_target(info: dict | None) -> str:
         held = _pct_pairs(blend.get("유지"))
         if held:
             text += f" · 유지 {held} (%)"
+        # 14차: 정책 평가 문항은 실현 유보를 목표로 지킴(하향 정규화 미적용).
+        floored = _pct_pairs(blend.get("실현하한"))
+        if floored:
+            text += f" · 정책평가 실현유지 {floored} (%)"
     if realized:
         text += f" · 실현 {realized} (%)"
     calls = info.get("호출")
