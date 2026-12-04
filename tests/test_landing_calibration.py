@@ -20,8 +20,10 @@ LATEST_ROWS = (
     "| 2026-11-27 조사 11차 · 300명 | 3.34%p | 5.5%p | 4/5 | 3/3 PASS |",
     "| 2026-11-27 조사 11차 · 1,000명 | 2.19%p | 3.4%p | 5/5 | 3/3 PASS (최고) |",
     "| 2026-11-27 조사 12차 · 300명 | 2.97%p | 6.8%p | 4/5 | 3/3 PASS |",
+    "| 2026-11-27 조사 13차 · 300명 | 2.70%p | 4.5%p | 4/5 | 3/3 PASS (300명 최고) |",
     "| 2026-10-30 조사 비정치 · 11차 300명 | 4.78%p | — | 4/5 | 참고 (판정선 없음) |",
     "| 2026-10-30 조사 비정치 · 12차 300명 | 5.44%p | — | 4/5 | 참고 (판정선 없음) |",
+    "| 2026-10-30 조사 비정치 · 13차 300명 | 3.42%p | — | 4/5 | 3/5 PASS · Q2 0.3%p·Q4 미달 |",
 )
 
 
@@ -61,3 +63,19 @@ def test_methodology_note_mentions_downgrade_guard():
 
     assert "하향 보정 금지 안전장치" in METHODOLOGY_NOTE
     assert "추출 목표를 유지" in METHODOLOGY_NOTE
+
+
+def test_methodology_note_mentions_macro_context():
+    """13차 거시·주택시장 지표 참고도 방법론 안내에 고지된다."""
+    from config import METHODOLOGY_NOTE
+
+    assert "거시·주택시장 지표" in METHODOLOGY_NOTE
+    assert "특정 보기를 고르라는 지시가 아니" in METHODOLOGY_NOTE
+    assert "청소년 모드에는 적용하지" in METHODOLOGY_NOTE
+
+
+def test_nonpolitical_13th_round_keeps_its_declared_verdict():
+    """13차 비정치 회차는 판정선을 선언했으므로 미달 2건이 표에 남는다."""
+    src = _source()
+    assert src.count("3/5 PASS · Q2 0.3%p·Q4 미달") == 2
+    assert src.count("13차는 측정 전에 판정선") == 2
