@@ -23,7 +23,7 @@ LATEST_ROWS = (
     "| 2026-11-27 조사 13차 · 300명 | 2.70%p | 4.5%p | 4/5 | 3/3 PASS (300명 최고) |",
     "| 2026-10-30 조사 비정치 · 11차 300명 | 4.78%p | — | 4/5 | 참고 (판정선 없음) |",
     "| 2026-10-30 조사 비정치 · 12차 300명 | 5.44%p | — | 4/5 | 참고 (판정선 없음) |",
-    "| 2026-10-30 조사 비정치 · 13차 300명 | 3.42%p | — | 4/5 | 3/5 PASS · Q2 0.3%p·Q4 미달 |",
+    "| 2026-10-30 조사 비정치 · 13차 300명 | 3.42%p | — | 4/5 | 3/5 PASS (선언 5개 기준) · Q2 0.3%p·Q4 미달 |",
 )
 
 
@@ -77,5 +77,5 @@ def test_methodology_note_mentions_macro_context():
 def test_nonpolitical_13th_round_keeps_its_declared_verdict():
     """13차 비정치 회차는 판정선을 선언했으므로 미달 2건이 표에 남는다."""
     src = _source()
-    assert src.count("3/5 PASS · Q2 0.3%p·Q4 미달") == 2
+    assert src.count("3/5 PASS (선언 5개 기준) · Q2 0.3%p·Q4 미달") == 2
     assert src.count("13차는 측정 전에 판정선") == 2
