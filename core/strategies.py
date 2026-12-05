@@ -401,6 +401,15 @@ def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
     return capped, info
 
 
+# 한 번의 분포추출 호출에 담을 문항 수.
+# 문항이 많은 설문(예: 33문항)을 한 호출에 다 물으면 응답 JSON이 모델의 출력
+# 한도를 넘어 일부 응답자만 돌아온다 — 실제로 서울대공원 33문항 설문에서
+# "LLM이 5건 요청에 1건을 반환했습니다"로 생성이 중단됐다(2026-12-05).
+# 문항을 나눠 호출하고 응답자별로 합치면 같은 분포 추출을 문항 수와 무관하게
+# 끝낼 수 있다. 6문항 × 5명이면 한 호출 출력이 4~5천 토큰 수준이다.
+DIST_QUESTIONS_PER_CALL = 6
+
+
 def _build_dist_prompt(choice_questions: list[dict],
                        persona_texts: list[str],
                        anchor_conditional: bool = False) -> str:
@@ -589,6 +598,35 @@ def _has_learned_dist(q: dict, ctx: GenerationContext) -> bool:
     return bool(info and info.get("dist"))
 
 
+def elicit_distributions(ctx: GenerationContext, questions: list[dict],
+                         ptexts: list[str], *, prompt_fn=None) -> list[dict]:
+    """문항을 나눠 분포추출 호출을 돌리고, 응답자별 {문항id: 확률분포}로 합친다.
+
+    한 호출에 문항을 모두 담으면(33문항 설문 등) 모델 출력 한도를 넘어 일부
+    응답자만 돌아오고 생성이 중단된다. 문항을 ``DIST_QUESTIONS_PER_CALL``개씩
+    나눠 호출하고 응답자별로 합치면 문항 수와 무관하게 끝낼 수 있다. 문항이
+    적으면 나누기 전과 똑같이 한 번만 호출한다(프롬프트도 같다).
+
+    ``prompt_fn(questions)``로 프롬프트를 바꿀 수 있고(조건부 추출 등), 없으면
+    표준 ``build_dist_prompt``를 쓴다. 반환값은 응답자 수와 같은 길이다.
+    """
+    expected = len(ptexts)
+    if not questions:
+        return [{} for _ in ptexts]
+    build = prompt_fn or (lambda qs: build_dist_prompt(ctx, qs, ptexts))
+    merged: list[dict] = [{} for _ in ptexts]
+    for start in range(0, len(questions), DIST_QUESTIONS_PER_CALL):
+        chunk = questions[start:start + DIST_QUESTIONS_PER_CALL]
+        parsed = _call_with_retry(ctx, build(chunk), expected,
+                                  check=_make_unmatched_check(chunk))
+        for i in range(expected):
+            prow = parsed[i] if isinstance(parsed[i], dict) else {}
+            for q in chunk:
+                if q.get("id") in prow:
+                    merged[i][q["id"]] = prow[q["id"]]
+    return merged
+
+
 # ----------------------------------------------------------------------------
 # 1) 분포학습 — 학습된 경험분포에서 직접 샘플링 (API 호출 없음)
 # ----------------------------------------------------------------------------
@@ -634,9 +672,8 @@ class DistributionElicitationStrategy(GenerationStrategy):
             ptexts = _attach_youth_scenes(ctx, personas, ptexts)
         # LLM 호출 + JSON 파싱, 최대 3회 재시도 (파싱 실패도 재시도 대상)
         # 미매칭 질량 초과 시에도 check이 ValueError를 던져 재시도한다.
-        parsed = _call_with_retry(
-            ctx, build_dist_prompt(ctx, questions, ptexts), len(personas),
-            check=_make_unmatched_check(questions))
+        # 문항이 많으면 나눠서 호출한다(DIST_QUESTIONS_PER_CALL).
+        parsed = elicit_distributions(ctx, questions, ptexts)
         out = []
         for i in range(len(personas)):
             ans = {}
@@ -762,19 +799,17 @@ class ConditionalElicitationStrategy(DistributionElicitationStrategy):
         # 학습된 분포가 없는 문항: 2차 호출로 앵커 조건부 확률 추정
         llm_rest = [q for q in rest if not _has_learned_dist(q, ctx)]
         if llm_rest:
-            rest_check = _make_unmatched_check(llm_rest)
             try:
-                parsed = _call_with_retry(
-                    ctx, _build_dist_prompt(llm_rest, cond_ptexts),
-                    len(personas), check=rest_check)
+                parsed = elicit_distributions(
+                    ctx, llm_rest, cond_ptexts,
+                    prompt_fn=lambda qs: _build_dist_prompt(qs, cond_ptexts))
             except ValueError:
                 # (a) 경량 폴백: 앵커 조건부 확률 요청을 명시한 확장
                 # 프롬프트로 재시도 (2차 호출 3회 전부 실패 시에만).
-                parsed = _call_with_retry(
-                    ctx,
-                    _build_dist_prompt(llm_rest, cond_ptexts,
-                                       anchor_conditional=True),
-                    len(personas), check=rest_check)
+                parsed = elicit_distributions(
+                    ctx, llm_rest, cond_ptexts,
+                    prompt_fn=lambda qs: _build_dist_prompt(
+                        qs, cond_ptexts, anchor_conditional=True))
             for i in range(len(personas)):
                 prow = parsed[i] if isinstance(parsed[i], dict) else {}
                 est_row: dict[str, dict[str, float]] = {}
