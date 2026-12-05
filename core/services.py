@@ -20,7 +20,7 @@ import unicodedata
 import zlib
 
 import pandas as pd
-from config import (DEFAULT_BATCH_SIZE, METHODOLOGY_NOTE,
+from config import (DEFAULT_BATCH_SIZE, METHODOLOGY_NOTE, MULTI_SEP,
                     NEMOTRON_EXTRACT_SIZE, NEMOTRON_EXTRACT_VERSION,
                     PERSONA_SOURCES, POLITICAL_IDEOLOGY_DIM,
                     POLITICAL_INTEREST_DIM, POLITICAL_INTEREST_SOURCE,
@@ -2077,6 +2077,28 @@ class _PageTracker:
         return _TABLE_HEADER_CM + _TABLE_ROW_CM * max(1, row_count)
 
 
+def _table_height_cm(headers, rows, widths_cm=None) -> float:
+    """표 인쇄 높이(cm) — 긴 보기 라벨이 여러 줄로 접히는 것을 반영한다.
+
+    행 수만으로 어림하면(예: 30자 보기가 세 줄로 접히는 서울대공원 다중선택
+    문항) 실제 표가 더 높아져, 그림+표 묶음이 페이지에서 갈라진다.
+    """
+    headers = [str(h) for h in headers]
+    widths = list(widths_cm) if widths_cm else _auto_column_widths(headers, rows)
+    chars_per_cm = 3.6                      # 10pt Pretendard 기준(한글 1자≈2단위)
+    # 머리글
+    head_lines = max([math.ceil(_display_width(h) / max(1.0, w * chars_per_cm))
+                      for h, w in zip(headers, widths)] or [1])
+    total = _TABLE_HEADER_CM + max(0, head_lines - 1) * 0.42
+    for values in rows:
+        lines = 1
+        for value, w in zip(values, widths):
+            lines = max(lines, math.ceil(_display_width(str(value))
+                                         / max(1.0, w * chars_per_cm)))
+        total += max(_TABLE_ROW_CM, 0.42 * lines + 0.16)
+    return total
+
+
 def _setup_docx_document():
     """보고서용 DOCX 문서 뼈대 (Pretendard 기본 폰트 · 10pt)."""
     from docx import Document
@@ -2177,10 +2199,28 @@ def option_summary_rows(df: pd.DataFrame, qid: str,
     """
     if df is None or getattr(df, "empty", True) or qid not in df.columns:
         return []
-    counts = df[qid].astype(str).value_counts()
     total = len(df)
     if not total:
         return []
+    if str((question or {}).get("type")) == "multi":
+        # 다중선택: 응답 문자열("보기A;보기B")을 보기 단위로 풀어 센다.
+        # (조합 문자열을 그대로 세면 'A;B' 같은 조합이 하나의 보기가 돼
+        #  분포가 읽히지 않는다 — 2026-12-05 서울대공원 보고서에서 확인)
+        counter: dict[str, int] = {}
+        blank = 0
+        for raw in df[qid].astype(str):
+            parts = [p.strip() for p in str(raw).split(MULTI_SEP) if p.strip()]
+            if not parts:
+                blank += 1
+                continue
+            for part in parts:
+                counter[part] = counter.get(part, 0) + 1
+        rows = [(opt, counter[opt], counter[opt] / total * 100.0)
+                for opt in ordered_options(question, list(counter))]
+        if blank:
+            rows.append(("해당 없음", blank, blank / total * 100.0))
+        return rows
+    counts = df[qid].astype(str).value_counts()
     present = [str(v) for v in counts.index if not _is_blank_answer(v)]
     lookup = {str(v): int(c) for v, c in counts.items()}
     rows = [(value, lookup.get(value, 0),
@@ -2876,7 +2916,11 @@ class ExportService:
             rows = option_summary_rows(df, q.get("id"), question=q)
             if not rows:
                 continue
-            group_cm = (_HEADING_L2_CM + layout.table_cm(len(rows))
+            group_cm = (_HEADING_L2_CM
+                        + _table_height_cm(["응답", "건수", "비율"],
+                                           [[l, f"{c:,}", f"{p}%"]
+                                            for l, c, p in rows],
+                                           widths_cm=[9, 3, 3])
                         + (_chart_height_cm(len(rows)) + _CAPTION_CM
                            if distribution_bar_png else 0) + _GROUP_PAD_CM)
             dist_groups.append((q, rows, group_cm))
@@ -2927,7 +2971,11 @@ class ExportService:
                                                       question=q)
                 if not rows:
                     continue
-                group_cm = (_HEADING_L2_CM + layout.table_cm(len(rows))
+                group_cm = (_HEADING_L2_CM
+                            + _table_height_cm([dim_label, "n"] + list(options),
+                                               [[r["구분"], int(r["n"])]
+                                                + [r["비율"].get(o, 0.0) for o in options]
+                                                for r in rows])
                             + (_chart_height_cm(len(rows), len(options),
                                                 stacked=True) + _CAPTION_CM
                                if crosstab_stacked_png else 0) + _GROUP_PAD_CM)
