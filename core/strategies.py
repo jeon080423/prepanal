@@ -156,19 +156,20 @@ def _check_batch(parsed: list, expected: int) -> list:
 
 def _call_with_retry(ctx: GenerationContext, prompt: str,
                      expected: int,
-                     check: Callable[[list], None] | None = None) -> list:
-    """LLM 1회 호출 + JSON 파싱, 최대 3회 재시도.
+                     check: Callable[[list], None] | None = None,
+                     attempts: int = 3) -> list:
+    """LLM 1회 호출 + JSON 파싱, 최대 `attempts`회 재시도(기본 3).
 
     JSON 파싱 실패(ValueError)도 재시도 대상이다 (파싱이 try 밖에 있어
     1회 실패로 실행 전체가 중단되던 결함 수정). 재시도 시 캐시를 우회해
-    새로 생성한다. 3회 전부 실패하면 마지막 오류를 던진다.
+    새로 생성한다. 모두 실패하면 마지막 오류를 던진다.
 
     check이 주어지면 파싱·배치 검증 후 check(parsed)를 호출한다.
     check이 ValueError를 던지면(예: 미매칭 질량 초과) 재시도한다.
     매 시도 후 ctx.last_call_attempts에 시도 횟수(1-based)를 기록한다.
     """
     last_err: ValueError | None = None
-    for attempt in range(3):
+    for attempt in range(max(1, int(attempts))):
         if attempt > 0:
             ctx.cache.pop(_cache_key(ctx.provider_id, ctx.model, prompt),
                           None)
@@ -184,6 +185,31 @@ def _call_with_retry(ctx: GenerationContext, prompt: str,
             ctx.last_call_attempts = attempt + 1
             continue
     raise last_err if last_err is not None else ValueError("LLM 호출 실패")
+
+
+def elicit_rows(ctx: GenerationContext, ptexts: list[str],
+                build_prompt: Callable[[list[str]], str],
+                check: Callable[[list], None] | None = None,
+                attempts: int = 3) -> list[dict]:
+    """응답자 무리를 한 번에 묻고, 돌아온 행이 모자라면 절반으로 나눠 다시 묻는다.
+
+    모델 출력 한도를 넘기면 요청한 응답자 수보다 적은 행이 돌아와 생성이
+    통째로 중단된다(문항이 많은 설문에서 반복). 나눠 물으면 각 호출의 출력이
+    작아져 끝까지 갈 수 있고, 나눠도 같은 응답자 순서가 유지된다.
+    한 명까지 졸여도 안 되면 그때는 오류를 그대로 올린다(조용한 폴백 없음).
+    """
+    if not ptexts:
+        return []
+    try:
+        return _call_with_retry(ctx, build_prompt(ptexts), len(ptexts),
+                                check=check, attempts=attempts)
+    except ValueError:
+        if len(ptexts) <= 1:
+            raise
+        mid = len(ptexts) // 2
+        head = elicit_rows(ctx, ptexts[:mid], build_prompt, check, attempts=2)
+        tail = elicit_rows(ctx, ptexts[mid:], build_prompt, check, attempts=2)
+        return head + tail
 
 
 def _make_unmatched_check(questions: list[dict]):
@@ -604,21 +630,24 @@ def elicit_distributions(ctx: GenerationContext, questions: list[dict],
 
     한 호출에 문항을 모두 담으면(33문항 설문 등) 모델 출력 한도를 넘어 일부
     응답자만 돌아오고 생성이 중단된다. 문항을 ``DIST_QUESTIONS_PER_CALL``개씩
-    나눠 호출하고 응답자별로 합치면 문항 수와 무관하게 끝낼 수 있다. 문항이
-    적으면 나누기 전과 똑같이 한 번만 호출한다(프롬프트도 같다).
+    나눠 호출하고(묶음 안에서도 모자라면 응답자를 반으로 나눠 다시 묻는다 —
+    ``elicit_rows``) 응답자별로 합치면 문항 수와 무관하게 끝낼 수 있다.
+    문항이 적으면 나누기 전과 똑같이 한 번만 호출한다(프롬프트도 같다).
 
-    ``prompt_fn(questions)``로 프롬프트를 바꿀 수 있고(조건부 추출 등), 없으면
-    표준 ``build_dist_prompt``를 쓴다. 반환값은 응답자 수와 같은 길이다.
+    ``prompt_fn(questions, persona_texts)``로 프롬프트를 바꿀 수 있고(조건부
+    추출 등), 없으면 표준 ``build_dist_prompt``를 쓴다. 반환값은 응답자 수와
+    같은 길이다.
     """
     expected = len(ptexts)
     if not questions:
         return [{} for _ in ptexts]
-    build = prompt_fn or (lambda qs: build_dist_prompt(ctx, qs, ptexts))
+    build = prompt_fn or (lambda qs, ps: build_dist_prompt(ctx, qs, ps))
     merged: list[dict] = [{} for _ in ptexts]
     for start in range(0, len(questions), DIST_QUESTIONS_PER_CALL):
         chunk = questions[start:start + DIST_QUESTIONS_PER_CALL]
-        parsed = _call_with_retry(ctx, build(chunk), expected,
-                                  check=_make_unmatched_check(chunk))
+        parsed = elicit_rows(ctx, ptexts,
+                             lambda ps: build(chunk, ps),
+                             check=_make_unmatched_check(chunk))
         for i in range(expected):
             prow = parsed[i] if isinstance(parsed[i], dict) else {}
             for q in chunk:
@@ -802,14 +831,14 @@ class ConditionalElicitationStrategy(DistributionElicitationStrategy):
             try:
                 parsed = elicit_distributions(
                     ctx, llm_rest, cond_ptexts,
-                    prompt_fn=lambda qs: _build_dist_prompt(qs, cond_ptexts))
+                    prompt_fn=lambda qs, ps: _build_dist_prompt(qs, ps))
             except ValueError:
                 # (a) 경량 폴백: 앵커 조건부 확률 요청을 명시한 확장
-                # 프롬프트로 재시도 (2차 호출 3회 전부 실패 시에만).
+                # 프롬프트로 재시도 (2차 호출 전부 실패 시에만).
                 parsed = elicit_distributions(
                     ctx, llm_rest, cond_ptexts,
-                    prompt_fn=lambda qs: _build_dist_prompt(
-                        qs, cond_ptexts, anchor_conditional=True))
+                    prompt_fn=lambda qs, ps: _build_dist_prompt(
+                        qs, ps, anchor_conditional=True))
             for i in range(len(personas)):
                 prow = parsed[i] if isinstance(parsed[i], dict) else {}
                 est_row: dict[str, dict[str, float]] = {}
@@ -1179,8 +1208,9 @@ class OpenEndedGenerationStrategy(GenerationStrategy):
         ptexts = self.persona_texts(ctx, personas, rng)
         # LLM 호출 + JSON 파싱, 최대 3회 재시도 (파싱 실패도 재시도 대상)
         # 주관식 값은 문자열이라 미매칭 check은 사실상 no-op이다.
-        parsed = _call_with_retry(
-            ctx, _build_open_prompt(questions, ptexts), len(personas),
+        # 출력 한도로 행이 모자라면 응답자를 나눠 다시 묻는다(elicit_rows).
+        parsed = elicit_rows(
+            ctx, ptexts, lambda ps: _build_open_prompt(questions, ps),
             check=_make_unmatched_check(questions))
         out = []
         for i in range(len(personas)):
