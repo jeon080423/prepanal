@@ -196,11 +196,33 @@ def test_result_report_embeds_chart_per_question_and_crosstab():
     assert "문항별 응답 분포" in headings
     assert any(h.startswith("교차분석") for h in headings)
     assert "핵심 소견" in headings and "방법론 안내" in headings
-    # 문항 2개 × (분포 + 교차) = 4장
-    assert len(_images(doc)) == 4
+    # 문항 2개 × (분포 1 + 교차 축 2 — 연령대·성별) = 6장
+    assert len(_images(doc)) == 6
     for png in _images(doc):
         with Image.open(io.BytesIO(png)) as image:
             assert round(image.info.get("dpi", (0, 0))[0]) == DPI
+
+
+def test_result_report_crosstab_covers_all_profile_axes():
+    """교차분석은 데이터에 있는 프로필 축(연령대·성별)을 모두 다룬다."""
+    doc = Document(io.BytesIO(ExportService.to_result_report_bytes(
+        _df(), questions=QUESTIONS)))
+    headings = [p.text for p in doc.paragraphs
+                if p.style.name.startswith("Heading")]
+    assert "교차분석 — 연령대별 응답" in headings
+    assert "교차분석 — 성별별 응답" in headings
+
+
+def test_result_report_crosstab_dims_can_be_limited():
+    """crosstab_dims로 축을 골라 넣을 수 있다(연령대만 — 기존 동작)."""
+    doc = Document(io.BytesIO(ExportService.to_result_report_bytes(
+        _df(), questions=QUESTIONS,
+        crosstab_dims=["프로필_연령대"])))
+    headings = [p.text for p in doc.paragraphs
+                if p.style.name.startswith("Heading")]
+    assert "교차분석 — 연령대별 응답" in headings
+    assert "교차분석 — 성별별 응답" not in headings
+    assert len(_images(doc)) == 4
 
 
 def test_result_report_has_no_pretest_sections():

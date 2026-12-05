@@ -233,7 +233,7 @@ def distribution_bar_png(rows, *, max_pct: float | None = None) -> bytes | None:
         x_max = peak * 1.05
     ticks = tuple(t for t in (0, 25, 50, 75, 100) if t <= x_max)
 
-    height = max(1.6, 0.44 * len(data) + 0.55)
+    height = max(1.4, 0.36 * len(data) + 0.45)
     with _rc():
         fig, ax = _new_figure(height)
         ypos = list(range(len(data)))
@@ -293,7 +293,7 @@ def crosstab_stacked_png(options, rows, *, dimension_label: str = "연령대"
               for i in range(len(options))]
     ncol = 2 if len(options) > 4 else min(len(options), 3)
     legend_rows = math.ceil(len(options) / ncol)
-    height = max(2.0, 0.46 * len(data) + 0.75 + 0.30 * legend_rows)
+    height = max(1.8, 0.42 * len(data) + 0.65 + 0.26 * legend_rows)
 
     with _rc():
         fig, ax = _new_figure(height)
