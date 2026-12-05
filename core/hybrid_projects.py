@@ -49,6 +49,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from .projects import StaleWriteError
+
 # 저장 429 재시도: 최대 시도 횟수·시도 간 대기(초, 지수 백오프).
 # 테스트에서 SAVE_RETRY_DELAYS를 (0, 0)으로 패치해 대기 없이 검증한다.
 SAVE_MAX_ATTEMPTS = 3
@@ -72,6 +74,24 @@ def _format_error(exc: BaseException) -> str:
     if code is not None:
         return f"{type(exc).__name__} {code}: {exc}"
     return f"{type(exc).__name__}: {exc}"
+
+
+def _accepts_base_updated_at(save_fn) -> bool:
+    """save_fn이 base_updated_at 키워드 인자를 받는지 확인한다.
+
+    테스트 더블·구형 저장소처럼 인자가 없는 save_project를 그대로
+    호출하기 위해서다(있는데 안 넘기면 덮어쓰기 감지가 조용히 꺼진다).
+    """
+    import inspect
+    try:
+        params = inspect.signature(save_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    if "base_updated_at" in params:
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD
+               for p in params.values())
+
 
 # 마지막으로 본 합집합 메타 캐시 (이름·소유권만 저장, 상태 데이터 없음).
 # ProjectStore.list_projects()가 *.json을 glob하므로 확장자를 붙이지 않는다.
@@ -111,6 +131,9 @@ class HybridProjectStore:
         # 저장됐으면 last_save_degraded=True (app.py가 사용자에게 알린다).
         self.last_save_degraded: bool = False
         self.last_save_error: str | None = None
+        # 마지막으로 주(Sheets)에 성공적으로 쓴 updated_at — 다음 저장의
+        # base_updated_at으로 넘겨 다른 세션의 덮어쓰기를 감지한다.
+        self.last_saved_at: str | None = None
         self._cache_path: Path | None = None
         if fallback is not None and hasattr(fallback, "dir"):
             try:
@@ -190,22 +213,34 @@ class HybridProjectStore:
         """주 저장소 인스턴스 버리기 — 다음 시도에 새로 만든다."""
         self._primary = None
 
-    def _primary_save(self, project_id: str, state: dict) -> None:
+    def _primary_save(self, project_id: str, state: dict,
+                      base_updated_at: str | None = None) -> None:
         """주 저장소에 저장. 429면 지수 백오프로 재시도한다.
 
         재시도 중에는 주 인스턴스를 버리지 않는다(_drop_primary 금지):
         같은 클라이언트로 다시 시도해야 스토어 플립 없이 복구된다.
         최종 실패 시 마지막 예외를 던진다(호출부가 로컬 폴백으로 간다).
         429가 아닌 에러는 재시도하지 않는다.
+        StaleWriteError(다른 세션이 더 최근에 저장)는 재시도해도 결과가
+        같고 로컬 폴백으로 숨기면 데이터가 섞이므로 그대로 전파한다.
         """
         primary = self._get_primary()
         if primary is None:
             raise RuntimeError("주 저장소가 설정되지 않았습니다.")
+        save_fn = primary.save_project
+        accepts_base = _accepts_base_updated_at(save_fn)
         last_exc: Exception | None = None
         for attempt in range(1, SAVE_MAX_ATTEMPTS + 1):
             try:
-                primary.save_project(project_id, state)
+                if accepts_base:
+                    save_fn(project_id, state,
+                            base_updated_at=base_updated_at)
+                else:
+                    save_fn(project_id, state)
+                self.last_saved_at = getattr(primary, "last_saved_at", None)
                 return
+            except StaleWriteError:
+                raise
             except Exception as e:  # noqa: BLE001 — 재시도 판정 후 폴백
                 last_exc = e
                 if (not _is_rate_limit_error(e)
@@ -384,7 +419,8 @@ class HybridProjectStore:
         self._owner[pid] = "local"
         return pid
 
-    def save_project(self, project_id: str, state: dict) -> None:
+    def save_project(self, project_id: str, state: dict,
+                     base_updated_at: str | None = None) -> None:
         # B-2: 저장 시도 결과를 매번 초기화한다. 주 실패 → 로컬 폴백이면
         # last_save_degraded=True로 남겨 app.py가 사용자에게 알린다.
         self.last_save_degraded = False
@@ -396,8 +432,13 @@ class HybridProjectStore:
             primary = self._get_primary()
             if primary is not None:
                 try:
-                    self._primary_save(project_id, state)
+                    self._primary_save(project_id, state, base_updated_at)
                     return
+                except StaleWriteError:
+                    # 다른 세션이 더 최근에 저장했다 — 로컬 폴백으로
+                    # 숨기지 않고 그대로 알린다(낡은 상태로 덮어쓰면
+                    # 새 결과가 사라진다).
+                    raise
                 except Exception as e:
                     # 주 저장 실패(429 재시도 포함) → 로컬에 안전본을 남기고
                     # 소유권을 옮긴다. 다음 load는 로컬 본을 찾아낸다.

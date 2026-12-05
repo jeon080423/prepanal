@@ -23,7 +23,7 @@ import pytest
 
 import core.hybrid_projects as hybrid_mod
 from core.hybrid_projects import HybridProjectStore
-from core.projects import PROJECT_STATE_KEYS, ProjectStore
+from core.projects import PROJECT_STATE_KEYS, ProjectStore, StaleWriteError
 from core.store import MemoryStore
 
 APP_PATH = Path(__file__).resolve().parents[1] / "app.py"
@@ -367,6 +367,8 @@ def _save_sandbox(store, project_store, session_state):
         "json": json,
         "hashlib": hashlib,
         "pd": pd,
+        # 2026-12-05: 저장 충돌(다른 세션의 더 최근 저장) 처리에 쓰인다.
+        "StaleWriteError": StaleWriteError,
     }
     for name in _SAVE_FUNCS:
         exec(srcs[name], ns)  # noqa: S102 — 테스트용 소스 실행

@@ -16,7 +16,7 @@ from .persona import (attach_political_axes, attach_political_interest,
                       sample_political_axes_pair, sample_political_interest,
                       sample_political_interests,
                       weighted_choice)
-from .projects import PROJECT_STATE_KEYS, ProjectStore
+from .projects import PROJECT_STATE_KEYS, ProjectStore, StaleWriteError
 from .hybrid_projects import HybridProjectStore
 from .sheets_projects import SheetsProjectStore
 from .providers import (AIProvider, PROVIDER_REGISTRY, UnknownProviderError,
@@ -59,5 +59,5 @@ __all__ = [
     "Store", "MemoryStore", "SessionStore",
     # projects
     "ProjectStore", "PROJECT_STATE_KEYS", "SheetsProjectStore",
-    "HybridProjectStore",
+    "HybridProjectStore", "StaleWriteError",
 ]

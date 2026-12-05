@@ -20,7 +20,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from .projects import _json_safe
+from .projects import _json_safe, StaleWriteError
 
 # 셀 문자 제한 (여유 있게 40000)
 CHUNK_SIZE = 40000
@@ -134,6 +134,10 @@ class SheetsProjectStore:
         self._client = None
         self._sh = None
         self._ws = None
+        # 마지막으로 시트에 쓴 updated_at (저장소 시각 형식, 서버 UTC).
+        # app.py가 다음 저장의 base_updated_at으로 써서 여러 세션의
+        # 덮어쓰기를 감지한다.
+        self.last_saved_at: str | None = None
 
     def _ensure(self):
         if self._ws is None:
@@ -215,9 +219,47 @@ AHPMASTER와 동일한 서비스 계정을 사용합니다.
         ws.append_row([project_id, clean_name, now, now])
         return project_id
 
-    def save_project(self, project_id: str, state: dict) -> None:
+    def _find_row_with_meta(
+            self, project_id: str) -> tuple[int | None, list[str]]:
+        """프로젝트 행 번호와 그 행의 값(A..끝)을 한 번에 가져온다.
+
+        반환: (행 번호 1-based | None, 그 행 값 목록). 없으면 (None, []).
+        _find_row()가 A열만 읽는 것과 달리, 저장 시 기존 데이터 폭을 알아야
+        꼬리(이전 청크가 더 길었을 때)를 지울 수 있다.
+        """
         ws = self._ensure()
-        # DataFrame → records 변환
+        row_num = self._find_row(project_id)
+        if row_num is None:
+            return None, []
+        return row_num, ws.row_values(row_num)
+
+    def _ensure_grid_width(self, ws, needed_cols: int) -> None:
+        """데이터 청크가 들어갈 만큼 열을 늘린다.
+
+        projects 시트는 26열로 시작하므로 청크가 22개를 넘으면(E..Z 초과)
+        범위가 시트 밖이 되어 API 오류가 난다. 필요한 만큼 열을 추가한다.
+        """
+        try:
+            current = int(getattr(ws, "col_count", 0) or 0)
+        except Exception:
+            current = 0
+        if current and needed_cols > current:
+            ws.add_cols(needed_cols - current)
+
+    def save_project(self, project_id: str, state: dict,
+                     base_updated_at: str | None = None) -> None:
+        """프로젝트 상태를 시트 행에 저장한다.
+
+        저장 순서를 지킨다: **데이터 청크를 먼저 한 번에 쓰고, updated_at을
+        맨 마지막에 쓴다.** 예전 구현은 updated_at을 먼저 올린 뒤 데이터를
+        지우고 다시 썼기 때문에, 중간에 실패하면 "저장 시각은 방금인데
+        내용은 예전" 상태가 남아 저장된 것처럼 보였다 (2026-12-05 서울대공원
+        60명 생성이 저장되지 않았는데 화면에 '저장되었습니다'가 뜬 증상).
+
+        base_updated_at을 주면 시트의 현재 updated_at과 비교해, 더 최근
+        저장이 있으면 StaleWriteError를 던져 낡은 세션의 덮어쓰기를 막는다.
+        """
+        # 직렬화 먼저 — 시트를 건드리기 전에 실패할 수 있는 일은 다 끝낸다.
         serializable = {}
         for k, v in state.items():
             if k == "results_df" and isinstance(v, pd.DataFrame):
@@ -228,23 +270,35 @@ AHPMASTER와 동일한 서비스 계정을 사용합니다.
         data_str = json.dumps(serializable, ensure_ascii=False)
         chunks = _split_data(data_str)
 
-        row_num = self._find_row(project_id)
+        ws = self._ensure()
+        row_num, existing_row = self._find_row_with_meta(project_id)
         now = datetime.now().strftime("%Y-%m-%d %H:%M")
         if row_num is None:
-            # 새로 추가
+            # 새로 추가 (updated_at 포함해 한 번에 — append는 한 요청이다).
+            self._ensure_grid_width(ws, 4 + max(1, len(chunks)))
             ws.append_row([project_id, "새 프로젝트", now, now] + chunks)
-        else:
-            # 기존 행 업데이트: A:D 메타 + E부터 데이터 청크
-            # updated_at 갱신
-            ws.update_cell(row_num, 4, now)
-            # 기존 데이터 영역 지우기 (충분한 범위)
-            ws.update(f"E{row_num}:Z{row_num}",
-                      [[""] * 22], value_input_option="RAW")
-            if chunks:
-                end_col = chr(ord("E") + len(chunks) - 1)
-                # Z를 넘어가면 확장 (실용적으로 22개면 880KB — 충분)
-                ws.update(f"E{row_num}:{end_col}{row_num}",
-                          [chunks], value_input_option="RAW")
+            self.last_saved_at = now
+            return
+
+        # 덮어쓰기 충돌 감지: 이 세션이 불러온(또는 저장한) 시각보다 시트가
+        # 더 최근이면 다른 세션이 먼저 저장한 것이다 — 데이터를 건드리지 않고
+        # 중단한다.
+        current_at = existing_row[3] if len(existing_row) > 3 else ""
+        if base_updated_at and current_at and current_at > base_updated_at:
+            raise StaleWriteError(current_at, base_updated_at)
+
+        # 1) 데이터 청크 — 이전 데이터 폭만큼 지우면서 한 번에 쓴다.
+        old_width = max(0, len(existing_row) - 4)
+        write_width = max(len(chunks), old_width)
+        if write_width > 0:
+            self._ensure_grid_width(ws, 4 + write_width)
+            end_col = _col_letter(4 + write_width)
+            values = list(chunks) + [""] * (write_width - len(chunks))
+            ws.update(f"E{row_num}:{end_col}{row_num}", [values],
+                      value_input_option="RAW")
+        # 2) updated_at 마지막 — 데이터가 들어간 뒤에만 저장 시각을 올린다.
+        ws.update_cell(row_num, 4, now)
+        self.last_saved_at = now
 
     def load_project(self, project_id: str) -> dict:
         ws = self._ensure()
