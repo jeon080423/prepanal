@@ -4,6 +4,15 @@
 
 ## 2026-12-05
 
+- **보고서 Pretendard 폰트 · APA 논문식 표 디자인 적용 (2026-12-05, 이슈 #116, 브랜치 `pickle/116`)**
+  - 사용자 지시: "폰트는 프리텐다드로 하고 표는 심플한 디자인으로 만들어 미국 논문에 제시된 표 모양을 참고해". 기존 보고서는 본문 `맑은 고딕`, 표는 Word 기본 `Light Grid Accent 1`(세로선 + 파란 줄무늬)이었고 차트는 NanumGothic이었다.
+  - **폰트**: `assets/fonts/Pretendard-Regular.ttf`·`Pretendard-Bold.ttf`(공식 릴리스 v1.3.9, SIL OFL 1.1 — `OFL-Pretendard.txt` 동봉)를 번들하고 NanumGothic 번들은 삭제. `core/report_charts.py`는 Regular·Bold를 모두 matplotlib에 등록해 차트 제목·축·레이블·범례가 Pretendard로 그려지고, 굵은 글씨는 Bold 파일을 쓴다(`_rc()`는 `font.sans-serif` 목록으로 지정 — `font.family`를 패밀리명으로 두면 굵기 탐색이 흔들린다).
+  - **Word 폰트**: `_apply_docx_fonts()`가 문서 스타일(docDefaults 포함)·본문·표 셀·머리글/바닥글의 모든 `w:rFonts`를 `Pretendard`(ascii·hAnsi·eastAsia·cs)로 채우고 테마 폰트 속성(`asciiTheme` 등)을 지운다 — 테마 속성이 남으면 Word가 원래 테마 폰트로 되돌린다. 결과 보고서·프리테스트 보고서·수정 설문지 초안 세 생성기 모두 같은 뼈대(`_setup_docx_document`)를 쓰고 저장 직전에 한 번 더 전수 적용한다.
+  - **APA(booktabs) 표**: `_docx_table`을 재작성 — ① 좌·우·안쪽 세로선(`left`·`right`·`insideV`)과 데이터 행 사이 선(`insideH`)은 `nil` ② 배경 줄무늬·음영 없음(`tblLook` 밴딩 끔, `w:shd` 제거) ③ 표 위·아래 굵은 실선 1.5pt(`sz=12`, `#17242C`), 머리글 아래 중간선 0.75pt(`sz=6`) ④ 셀 상하 여백 80dxa(약 0.14cm)·좌우 110dxa ⑤ 머리글 굵게·다크 차콜, 텍스트 열 왼쪽·숫자 열(건수·비율·n·인원·%) 오른쪽 정렬(값 자동 판별 + `align` 인자로 지정 가능) ⑥ 기존 `tblHeader`(쪽 넘김 시 머리글 반복)·`cantSplit`(행 분할 방지) 유지. 수정 설문지 초안의 '개선 제안 요약' 표도 같은 헬퍼로 바꿔 세 문서의 표가 모두 같은 모양이다.
+  - **표지 정리(요청 범위 밖 소소한 수정)**: 기본 템플릿의 파란 제목 밑줄(`pBdr`)과 네이비/파랑 제목 색을 없애고 제목·소제목을 다크 차콜(`#17242C`)로 — APA 표와 톤을 맞췄다.
+  - 테스트: `tests/test_report_docx_style.py` 신규 27건(세 문서의 모든 run 폰트·테마 속성 제거, 모든 표의 3선 구조·세로선 없음·음영 없음, 머리글 굵기·색·아래 선, 마지막 행 굵은 선, 셀 여백, 숫자/텍스트 열 정렬, `align` 인자, `tblHeader`·`cantSplit` 유지). `tests/test_report_charts.py`는 폰트 테스트를 Pretendard Regular/Bold 실제 탐색으로 바꾸고 rc 설정·한글 글리프 누락 없음 테스트를 추가. 전체 **1202 passed, 1 failed**(base와 동일한 `test_nemotron`).
+  - 렌더링 검증: 로컬 생성 3종(결과·프리테스트·수정 설문지)을 Google Docs 변환(docx→Google Doc→PDF)으로 렌더링해 표 3선·정렬·여백·차트 삽입을 확인. Google Docs에는 Pretendard가 없어 본문은 대체 폰트로 표시되지만(차트 PNG는 Pretendard로 구워짐), `.docx`의 폰트 지정은 테스트로 전수 확인했다.
+
 - **Word 보고서 차트 추가 + 결과/프리테스트 보고서 분리 (2026-12-05, 이슈 #113, 브랜치 `pickle/113`)**
   - 결과 보고서에 시각화가 없어 표만으로 분포·집단 차이를 읽어야 했고, 설문 진단(프리테스트)과 조사 결과가 한 파일에 섞여 있었다. 보고서를 두 개로 나누고 차트를 넣었다.
   - `core/report_charts.py` 신규 — matplotlib `Figure`/`FigureCanvasAgg`(pyplot 전역 상태 없음)로 PNG DPI 200. ① 문항별 분포 가로 막대(비율·건수 레이블, 최다 보기 민트 강조, '해당 없음' 그레이, 100% 축·점선 그리드) ② 프로필 축별 100% 누적 가로 막대(조각 안 비율 표시 ≥7%, 범례 2~3열, `n` 병기). 브랜드 팔레트만 사용(`#176F68`·`#39BCA7`·`#17242C`·뉴트럴). 보기 1개 이하·행 2개 미만·합계 0이면 `None`(그림 생략, 예외 없음).
