@@ -191,7 +191,7 @@ from core import (QUESTION_TYPE_REGISTRY, PROVIDER_REGISTRY, ExportService, Gene
                   LearningService, PdfQuestionnaireService, QuestionnaireService, SessionStore,
                   auth_status, get_provider, get_question_type,
                   ProjectStore, PROJECT_STATE_KEYS, SheetsProjectStore,
-                  HybridProjectStore,
+                  HybridProjectStore, StaleWriteError,
                   load_nemotron_extract, nemotron_default_quotas)
 from core.diagnostics import format_fallback_warning, model_switched
 from core.macro_context import build as build_macro_context
@@ -1368,6 +1368,8 @@ def _save_current_project() -> str:
       다음 저장 때 HybridProjectStore가 Sheets 행으로 되돌린다(동기화).
       저장 지점을 갱신하지 않으므로 자동 저장이 복구 후 다시 시도한다.
     - "failed": 주·로컬 모두 실패. 저장 지점 미갱신 + 에러 표시.
+    - "conflict": 다른 세션이 더 최근에 저장한 프로젝트라 덮어쓰지 않음.
+      (시트 데이터는 그대로, 새로고침 후 다시 저장해야 한다.)
     - "blocked": 빈 상태로 기존 행을 덮어쓰지 않도록 저장 중단.
     - "no-project": 저장할 프로젝트가 없음.
     """
@@ -1405,7 +1407,20 @@ def _save_current_project() -> str:
                 )
                 return "blocked"
     try:
-        _project_store.save_project(pid, state)
+        _base_at = st.session_state.get("_base_updated_at")
+        _project_store.save_project(pid, state, base_updated_at=_base_at)
+    except StaleWriteError as e:
+        # 다른 세션이 더 최근에 저장한 프로젝트를 낡은 상태로 덮어쓰려는
+        # 경우 — 데이터를 건드리지 않고 중단한다. 로컬 임시 저장으로
+        # 숨기면 두 세션의 결과가 섞이므로 그대로 알린다.
+        msg = (f"저장을 중단했습니다: 다른 세션이 더 최근({e.saved_at})에 "
+               f"저장했습니다. 이 탭의 내용은 {e.base_at} 시점입니다. "
+               "페이지를 새로고침해 최신 내용을 불러온 뒤 다시 저장해 주세요.")
+        st.session_state["_save_error"] = msg
+        st.session_state.pop("_save_degraded", None)
+        st.session_state.pop("_save_degraded_msg", None)
+        st.error(msg)
+        return "conflict"
     except Exception as e:
         # 주·로컬 모두 실패 — 저장된 것처럼 보이면 안 된다.
         msg = (f"저장 실패 — 다시 시도해 주세요. "
@@ -1435,6 +1450,17 @@ def _save_current_project() -> str:
     # 출처가 다르므로 표시 시 'KST'를 붙인다 (B-2).
     st.session_state["_last_saved_at_kst"] = True
     st.session_state["_last_saved_fp"] = _state_fingerprint(state)
+    st.session_state["_saved_this_session"] = True
+    # 다음 저장의 덮어쓰기 감지 기준: 방금 시트에 쓴 updated_at.
+    # 저장소가 알려주지 않으면 시트 메타를 한 번 읽어 확인한다.
+    _saved_at = getattr(_project_store, "last_saved_at", None)
+    if not _saved_at:
+        try:
+            _saved_at = (_project_store.get_meta(pid) or {}).get("updated_at")
+        except Exception:
+            _saved_at = None
+    if _saved_at:
+        st.session_state["_base_updated_at"] = _saved_at
     return "ok"
 
 
@@ -1511,9 +1537,17 @@ def _load_project_to_store(pid: str):
         # +9시간(KST) 변환하므로 여기서는 원문 그대로 두고 KST 플래그를
         # False로 둔다 (B-2 표시만 수정, 이중 변환 금지).
         st.session_state["_last_saved_at_kst"] = False
+        # 덮어쓰기 감지 기준: 이 세션이 불러온 시점의 시트 updated_at.
+        st.session_state["_base_updated_at"] = (
+            st.session_state["_last_saved_at"] or None)
+        # 불러오기만 한 상태 — 이 세션에서 저장한 것으로 표시하지 않는다
+        # (다른 세션의 저장이 '저장되었습니다'처럼 보이던 오해 방지).
+        st.session_state["_saved_this_session"] = False
     except Exception:
         st.session_state["_last_saved_at"] = ""
         st.session_state["_last_saved_at_kst"] = False
+        st.session_state["_base_updated_at"] = None
+        st.session_state["_saved_this_session"] = False
 
 
 def _resolve_project_after_login(project_store, session_project_id):
@@ -3811,7 +3845,24 @@ def step4():
             except Exception:
                 pass
             st.rerun()
-    if st.button("생성 시작", type="primary", disabled=not can_run):
+    # 생성 버튼: 중단 기록이 있으면 무엇을 하는지 버튼에 그대로 말한다
+    # (이어서 = 완료 배치는 LLM 호출 없이 재현하고 남은 배치만 생성).
+    _run_label = "생성 시작"
+    if _resume_ok and isinstance(_resume_cp, dict):
+        try:
+            _done_b = int(_resume_cp.get("completed_batches") or 0)
+        except (TypeError, ValueError):
+            _done_b = 0
+        _total_b = ((int(n) + DEFAULT_BATCH_SIZE - 1) // DEFAULT_BATCH_SIZE
+                    if int(n) > 0 else 0)
+        if _total_b and _done_b >= _total_b:
+            _run_label = "저장만 다시 시도 (완료된 결과)"
+            st.caption(
+                f"{_done_b}/{_total_b}배치가 이미 완료됐습니다. 다시 생성하지 "
+                "않고 같은 결과를 프로젝트에 저장합니다.")
+        else:
+            _run_label = f"이어서 생성 ({_done_b}/{_total_b}배치 완료)"
+    if st.button(_run_label, type="primary", disabled=not can_run):
         if not code_ok:
             st.error("🔒 액세스 코드를 입력해야 생성을 시작할 수 있습니다. (좌측 사이드바에서 입력)")
         elif not ok:
@@ -3896,15 +3947,10 @@ def step4():
                 # (step5 diagnose estimated 배선 + 재로드 후에도 유지).
                 store.set("gen_estimation", gen_service.last_estimation)
                 store.set("gen_execution", gen_service.last_execution)
-                store.set("gen_checkpoint", None)
-                store.set("gen_seed", None)
-                # 생성 완료 시 durable 체크포인트도 함께 삭제한다.
-                try:
-                    if store.get("project_id"):
-                        _project_store.delete_checkpoint(
-                            store.get("project_id"))
-                except Exception:
-                    pass
+                # 체크포인트는 **저장이 확인된 뒤에** 지운다. 예전에는
+                # 생성이 끝나자마자 체크포인트를 지우고 나서 저장했기 때문에,
+                # 저장이 실패하거나 세션이 그 순간 끊기면 방금 만든 결과를
+                # 되살릴 방법이 없었다(2026-12-05 서울대공원 60명).
                 if (gen_service.last_resume_info
                         and gen_service.last_resume_info.get("resumed_batches")):
                     _ri = gen_service.last_resume_info
@@ -3917,12 +3963,31 @@ def step4():
                             "LLM 재호출)")
                     st.info(_resume_msg)
                 progress.progress(1.0, text="완료")
-                st.success(f"{len(df)}건 생성 완료")
+                # 생성 완료 후 프로젝트 자동 저장 — 저장 결과를 본다.
+                _save_status = _save_current_project()
+                if _save_status == "ok":
+                    st.success(f"{len(df)}건 생성 완료 · 저장 확인됨")
+                    # 저장이 확인된 뒤에만 체크포인트·seed를 지운다.
+                    store.set("gen_checkpoint", None)
+                    store.set("gen_seed", None)
+                    try:
+                        if store.get("project_id"):
+                            _project_store.delete_checkpoint(
+                                store.get("project_id"))
+                    except Exception:
+                        pass
+                else:
+                    # 저장이 확인되지 않았다 — 완료된 배치를 체크포인트에
+                    # 그대로 남겨, '생성 시작'을 다시 누르면 LLM 호출 없이
+                    # 같은 결과를 다시 만들어 저장만 재시도할 수 있게 한다.
+                    st.warning(
+                        "생성은 끝났지만 결과가 저장되지 않았습니다 "
+                        f"(저장 상태: {_save_status}). 완료된 {len(df)}건은 "
+                        "중단 기록에 보관되어 있습니다 — '생성 시작'을 다시 "
+                        "누르면 새로 만들지 않고 저장만 다시 시도합니다.")
                 _reason = (gen_service.last_execution or {}).get("fallback_reason") or {}
                 if auto_switched:
                     st.warning(format_fallback_warning(current_model(), used_model, _reason))
-                # 생성 완료 후 프로젝트 자동 저장
-                _save_current_project()
             except Exception as e:
                 st.error(f"생성 실패: {e}")
                 # C3 워커 D (과제 5): 체크포인트 버전 불일치 ValueError의
@@ -4488,7 +4553,13 @@ def _render_save_status():
         )
         suffix = f" · {display_at} KST" if display_at else ""
         suffix += f" · {storage}" if storage else ""
-        st.caption(f"✅ 저장됨{suffix}")
+        # 이 세션에서 저장한 것이 아니면 '저장되었습니다'라고 말하지 않는다.
+        # 불러온 저장본과 화면이 같을 뿐이다 (다른 세션의 저장 시각이
+        # 이 세션의 저장처럼 보이던 오해 방지).
+        if st.session_state.get("_saved_this_session"):
+            st.caption(f"✅ 저장됨{suffix}")
+        else:
+            st.caption(f"✅ 저장본과 같은 내용{suffix} (이 세션에서 저장한 기록 없음)")
     else:
         st.caption("● 저장되지 않은 변경 있음 — 저장 버튼을 눌러주세요.")
 

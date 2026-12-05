@@ -47,6 +47,24 @@ PROJECT_STATE_KEYS = [
 ]
 
 
+class StaleWriteError(RuntimeError):
+    """더 최근에 저장된 프로젝트를 이 세션의 낡은 상태로 덮어쓰려 할 때.
+
+    여러 탭·세션이 같은 프로젝트를 열어 둔 상태에서 낡은 세션이 저장하면
+    다른 세션이 방금 저장한 결과(예: 60명 생성)가 조용히 사라진다.
+    save_project(base_updated_at=...)가 시트의 updated_at을 기준으로
+    이 상황을 감지해 던진다. 호출부는 저장을 중단하고 사용자에게
+    새로고침을 안내해야 한다 — 로컬 폴백으로 숨기면 안 된다.
+    """
+
+    def __init__(self, saved_at: str, base_at: str):
+        self.saved_at = saved_at or ""
+        self.base_at = base_at or ""
+        super().__init__(
+            f"다른 세션이 {self.saved_at}에 더 최근 내용을 저장했습니다 "
+            f"(이 세션이 불러온 시점: {self.base_at}).")
+
+
 def _json_safe(obj):
     """numpy 타입 등을 JSON 직렬화 가능하게 변환."""
     import numpy as np
@@ -118,8 +136,13 @@ class ProjectStore:
             json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         return project_id
 
-    def save_project(self, project_id: str, state: dict) -> None:
-        """현재 상태를 프로젝트에 저장."""
+    def save_project(self, project_id: str, state: dict,
+                     base_updated_at: str | None = None) -> None:
+        """현재 상태를 프로젝트에 저장.
+
+        base_updated_at은 Sheets 저장소와 인터페이스를 맞추기 위한 인자로,
+        로컬 파일 저장소에서는 쓰지 않는다(로컬은 단일 프로세스 파일 쓰기).
+        """
         path = self._path(project_id)
         if path.exists():
             data = json.loads(path.read_text(encoding="utf-8"))
