@@ -332,3 +332,37 @@ def test_generation_block_deletes_checkpoint_only_after_saved():
     assert save_at < delete_at, "저장 확인 전에 체크포인트를 지우면 안 된다"
     # 저장이 확인되지 않았을 때 안내 문구가 있다
     assert "저장되지 않았습니다" in block
+
+
+# ---------------------------------------------------------------------------
+# 8. 목록 조회는 메타 4열만 읽는다 (읽기 할당량·429 방지)
+# ---------------------------------------------------------------------------
+def test_list_projects_reads_only_meta_columns():
+    class RangeWorksheet(FakeWorksheet):
+        def __init__(self, rows, col_count=26):
+            super().__init__(rows, col_count=col_count)
+            self.get_ranges: list[str] = []
+
+        def get(self, range_name):
+            self.get_ranges.append(range_name)
+            rows = self.get_all_values()
+            start, _, end = range_name.partition(":")
+            end_digits = "".join(c for c in end if c.isdigit())
+            if not end_digits:
+                return [r[:4] for r in rows]        # A1:D (끝 행 생략)
+            num = int(end_digits)
+            return [rows[num - 1][:4]]
+
+    store = SheetsProjectStore()
+    ws = RangeWorksheet([HEADER, _row("p1", chunks=["x" * 100])])
+    store._ws = ws
+    store._sh = object()
+
+    projects = store.list_projects()
+
+    assert projects[0]["id"] == "p1"
+    assert ws.get_ranges == ["A1:D"]
+    # get_meta도 메타 4열만
+    meta = store.get_meta("p1")
+    assert meta["updated_at"] == "2026-12-05 10:04"
+    assert ws.get_ranges[-1] == "A2:D2"

@@ -170,8 +170,15 @@ AHPMASTER와 동일한 서비스 계정을 사용합니다.
 
     def list_projects(self) -> list[dict]:
         ws = self._ensure()
-        # get_all_records()는 헤더 중복 시 예외를 던지므로 get_all_values()로 직접 파싱
-        values = ws.get_all_values()
+        # get_all_records()는 헤더 중복 시 예외를 던지므로 직접 파싱.
+        # A:D(메타 4열)만 읽는다 — 데이터 청크(E열부터: 프로젝트당
+        # 수십~수백KB)까지 전부 읽으면 목록 한 번에 수MB를 내려받아
+        # Sheets 읽기 할당량(분당)을 금방 소모하고 429로 앱이 로컬 폴백으로
+        # 떨어진다 (2026-12-05 서울대공원 저장 시도 중 관측).
+        try:
+            values = ws.get("A1:D")
+        except Exception:
+            values = ws.get_all_values()
         if not values:
             return []
         header = values[0]
@@ -322,7 +329,11 @@ AHPMASTER와 동일한 서비스 계정을 사용합니다.
         row_num = self._find_row(project_id)
         if row_num is None:
             return {}
-        row = ws.row_values(row_num)
+        # 메타 4열만 읽는다 (데이터 청크까지 읽지 않는다)
+        try:
+            row = ws.get(f"A{row_num}:D{row_num}")[0]
+        except Exception:
+            row = ws.row_values(row_num)
         return {
             "id": row[0] if len(row) > 0 else "",
             "name": row[1] if len(row) > 1 else "",
