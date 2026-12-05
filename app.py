@@ -1301,11 +1301,47 @@ st.markdown(
 # ----------------------------------------------------------------------------
 _storage_label = "💻 로컬 (리부트 시 삭제됨)"
 _project_store = ProjectStore()
+
+# 목록·메타 조회 캐시 (2026-12-05): Streamlit은 위젯 조작·재연결마다
+# 스크립트를 다시 실행한다. 그때마다 시트를 읽으면 분당 읽기 한도(429)를
+# 순식간에 소모해 앱이 로컬 폴백으로 떨어지고, 그 상태에서 생성하면
+# 결과가 시트에 저장되지 않는다. 몇 초캐시로 읽기 횟수를 크게 줄인다.
+PROJECTS_CACHE_TTL = 20.0
+_PROJECTS_CACHE_KEY = "_projects_list_cache_v1"
+
+
+def _cached_list_projects(force: bool = False) -> list[dict]:
+    """프로젝트 목록을 세션에 잠시 캐시한다(기본 20초).
+
+    force=True면 즉시 다시 읽고 캐시를 갱신한다(생성·삭제·이름변경·저장 뒤).
+    """
+    import time as _time
+    now = _time.time()
+    if not force:
+        hit = st.session_state.get(_PROJECTS_CACHE_KEY)
+        if (isinstance(hit, tuple) and len(hit) == 2
+                and now - hit[0] < PROJECTS_CACHE_TTL):
+            return hit[1]
+    try:
+        data = _project_store.list_projects()
+    except Exception:
+        data = st.session_state.get(_PROJECTS_CACHE_KEY, (0, []))[1]
+    st.session_state[_PROJECTS_CACHE_KEY] = (now, data)
+    return data
+
+
+def _invalidate_projects_cache() -> None:
+    st.session_state.pop(_PROJECTS_CACHE_KEY, None)
+
+
 if SheetsProjectStore.is_configured():
     try:
-        _sheets_store = SheetsProjectStore()
-        # 실제 연결 테스트 (권한 문제 등을 조기에 감지)
-        _sheets_store.list_projects()
+        # 연결 테스트는 새 세션에서 한 번만 한다. 매 rerun마다 하면
+        # 읽기 한도를 그 테스트만으로도 소모한다.
+        if not st.session_state.get("_sheets_probe_ok"):
+            _sheets_store = SheetsProjectStore()
+            _sheets_store.list_projects()
+            st.session_state["_sheets_probe_ok"] = True
         _storage_label = "☁️ Google Sheets"
     except Exception as e:
         # Sheets 연결 실패 시 로컬로 폴백하고 경고 표시
@@ -1736,14 +1772,14 @@ def _handle_fresh_after_verify():
 # 코드 입력 직후에는 _handle_fresh_after_verify()가 (a) 세션 유지 /
 # (b) 최근 프로젝트 불러오기 / (c) 0개일 때만 최초 1개 생성을 정한다.
 # 빈 상태로 기존 행을 덮어쓰지 않는다 (B-1).
-projects = _project_store.list_projects()
+projects = _cached_list_projects()
 current_pid = store.get("project_id")
 project_ids = [p["id"] for p in projects]
 if st.session_state.pop("_fresh_after_verify", False):
     # 코드 입력 직후: 새로고침·재로그인 때 빈 프로젝트를 자동 생성하지
     # 않는다 (결함 3). 선택은 _handle_fresh_after_verify()가 정한다.
     current_pid = _handle_fresh_after_verify()
-    projects = _project_store.list_projects()
+    projects = _cached_list_projects(force=True)
     project_ids = [p["id"] for p in projects]
 elif not is_code_verified():
     # 코드 입력 전: 기존 작업을 불러오지 않음
@@ -2564,7 +2600,7 @@ def _render_projects_page():
             st.markdown(SheetsProjectStore.setup_guide())
     # 프로젝트 목록 (텍스트 + 프로젝트별 열기/삭제)
     st.subheader("프로젝트 목록")
-    _all_projects = _project_store.list_projects()
+    _all_projects = _cached_list_projects()
     if not _all_projects:
         st.caption("프로젝트가 없습니다.")
     for _p in _all_projects:
@@ -2588,7 +2624,8 @@ def _render_projects_page():
                 else:
                     _autosave_current_project()
                     _project_store.delete_project(_p["id"])
-                    _remaining = _project_store.list_projects()
+                    _invalidate_projects_cache()
+                    _remaining = _cached_list_projects(force=True)
                     _load_project_to_store(_remaining[0]["id"])
                     store.set("page", "projects")
                     st.rerun()
@@ -2606,6 +2643,7 @@ def _render_projects_page():
             except ValueError as e:
                 st.error(str(e))
             else:
+                _invalidate_projects_cache()
                 _save_current_project()
                 _load_project_to_store(new_pid)
                 st.rerun()
@@ -2741,8 +2779,14 @@ def _render_header():
         try:
             _pid = store.get("project_id")
             if _pid:
-                _meta = _project_store.get_meta(_pid)
-                _proj_name = (_meta or {}).get("name", "")
+                # 헤더 프로젝트명도 매 rerun마다 시트를 읽지 않게 캐시한다.
+                _name_key = f"_proj_name_cache_{_pid}"
+                _cached_name = st.session_state.get(_name_key)
+                if _cached_name is None:
+                    _meta = _project_store.get_meta(_pid)
+                    _cached_name = (_meta or {}).get("name", "")
+                    st.session_state[_name_key] = _cached_name
+                _proj_name = _cached_name
         except Exception:
             _proj_name = ""
         _proj_line = (
