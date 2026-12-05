@@ -2061,13 +2061,22 @@ def pretest_summary(df: pd.DataFrame, findings: list[dict],
             "이슈 문항 수": len(affected)}
 
 
+def _now_kst():
+    """현재 시각(KST) — 서버(UTC)와 무관하게 앱과 같은 기준을 쓴다 (B-2)."""
+    from datetime import datetime, timedelta, timezone
+    return datetime.now(timezone(timedelta(hours=9)))
+
+
 def _docx_cover(doc, title_text: str, df: pd.DataFrame, meta: dict | None,
                 subtitle: str | None = None) -> None:
-    """표지 — 제목·생성일시·합성 표기·근거(문항/응답)."""
-    from datetime import datetime
+    """표지 — 제목·생성일시·합성 표기·근거(문항/응답).
 
+    생성일시는 앱과 같은 KST 기준이다. 서버(UTC) 시각을 그대로 적으면
+    '기본 정보'의 생성일시와 9시간 어긋난다.
+    """
     from docx.enum.text import WD_ALIGN_PARAGRAPH
     from docx.shared import Pt, RGBColor
+
 
     title = doc.add_heading(title_text, level=0)
     title.alignment = WD_ALIGN_PARAGRAPH.CENTER
@@ -2080,7 +2089,7 @@ def _docx_cover(doc, title_text: str, df: pd.DataFrame, meta: dict | None,
 
     p = doc.add_paragraph()
     p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    run = p.add_run(f"생성일시: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    run = p.add_run(f"생성일시: {_now_kst().strftime('%Y-%m-%d %H:%M')} KST")
     run.font.size = Pt(9)
     run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
 
@@ -2626,7 +2635,7 @@ class ExportService:
         run.font.size = Pt(11)
         p = doc.add_paragraph()
         p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = p.add_run(f"생성일시: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+        run = p.add_run(f"생성일시: {_now_kst().strftime('%Y-%m-%d %H:%M')} KST")
         run.font.size = Pt(9)
         run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
         p = doc.add_paragraph()
