@@ -222,7 +222,12 @@ def test_call_with_retry_check_raises_then_retries():
 
 
 def test_batch_retry_exhausted_raises_value_error(q_holdout):
-    """3회 전부 미매칭 임계를 초과하면 ValueError가 올라온다."""
+    """3회 전부 미매칭 임계를 초과하면 ValueError가 올라온다.
+
+    실패가 계속되면 응답자를 반으로 나눠(1명까지) 한 번 더 시도하므로 호출
+    횟수는 3회보다 많을 수 있다(2026-12-05 분할 재시도). 한 명에서도 실패하면
+    조용히 넘기지 않고 오류를 올린다.
+    """
     calls = {"n": 0}
 
     def stub(pid, prompt, model):
@@ -237,8 +242,8 @@ def test_batch_retry_exhausted_raises_value_error(q_holdout):
     with pytest.raises(ValueError):
         DistributionElicitationStrategy().generate(
             ctx, [q_holdout], _two_personas(), random.Random(1))
-    assert calls["n"] == 3, "최대 3회까지 시도해야 한다"
-    assert ctx.last_call_attempts == 3
+    assert calls["n"] >= 3, "재시도 후 나눠서라도 여러 번 시도해야 한다"
+    assert ctx.last_call_attempts >= 1
 
 
 # ----------------------------------------------------------------------------
