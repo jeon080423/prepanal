@@ -162,3 +162,15 @@ def test_open_ended_strategy_finishes_with_truncating_model():
         ctx, open_qs, _personas(5), random.Random(2))
     assert len(answers) == 5
     assert all(set(a) == {q["id"] for q in open_qs} for a in answers)
+
+
+def test_multi_select_distribution_counts_each_option():
+    """다중선택 응답('가;나')은 보기 단위로 풀어 센다(조합 문자열 하나로 세지 않는다)."""
+    import pandas as pd
+    from core.services import option_summary_rows
+
+    df = pd.DataFrame({"Q": ["가;나", "가;나", "나;다", "", "가"]})
+    rows = option_summary_rows(df, "Q", {"id": "Q", "type": "multi",
+                                         "options": ["가", "나", "다"]})
+    assert rows == [("가", 3, 60.0), ("나", 3, 60.0), ("다", 1, 20.0),
+                    ("해당 없음", 1, 20.0)]
