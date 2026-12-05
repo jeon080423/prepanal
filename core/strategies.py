@@ -166,14 +166,20 @@ def _call_with_retry(ctx: GenerationContext, prompt: str,
 
     check이 주어지면 파싱·배치 검증 후 check(parsed)를 호출한다.
     check이 ValueError를 던지면(예: 미매칭 질량 초과) 재시도한다.
+    보기 키 불일치처럼 **어떤 키를 써야 하는지 알려줄 수 있는 오류**면
+    (오류에 question_id·options가 붙어 있으면) 다음 시도 프롬프트에
+    정확한 보기 목록을 덧붙인다 — 같은 프롬프트로만 다시 물으면 모델이
+    같은 실수를 반복해 3회를 다 쓰는 경우가 있었다(2026-12-05
+    서울대공원 Q26: 0~10 척도 문항에서 전 질량 미매칭).
     매 시도 후 ctx.last_call_attempts에 시도 횟수(1-based)를 기록한다.
     """
     last_err: ValueError | None = None
+    prompt_now = prompt
     for attempt in range(max(1, int(attempts))):
         if attempt > 0:
-            ctx.cache.pop(_cache_key(ctx.provider_id, ctx.model, prompt),
+            ctx.cache.pop(_cache_key(ctx.provider_id, ctx.model, prompt_now),
                           None)
-        raw = cached_generate(ctx, prompt)
+        raw = cached_generate(ctx, prompt_now)
         try:
             parsed = _check_batch(parse_json_array(raw), expected)
             if check is not None:
@@ -183,8 +189,34 @@ def _call_with_retry(ctx: GenerationContext, prompt: str,
         except ValueError as e:
             last_err = e
             ctx.last_call_attempts = attempt + 1
+            note = _unmatched_feedback_note(e)
+            if note:
+                prompt_now = prompt + "\n\n" + note
             continue
     raise last_err if last_err is not None else ValueError("LLM 호출 실패")
+
+
+def _unmatched_feedback_note(err: BaseException) -> str:
+    """미매칭 질량 오류에 붙은 문항·보기 목록으로 교정 지시를 만든다.
+
+    보기 키 불일치가 아닌 오류(파싱 실패 등)에는 빈 문자열을 돌려준다 —
+    프롬프트를 바꾸지 않고 기존처럼 재시도한다.
+    """
+    qid = getattr(err, "question_id", None)
+    options = getattr(err, "options", None)
+    if not qid or not options:
+        return ""
+    listed = " | ".join(str(o) for o in list(options)[:40])
+    raw_keys = getattr(err, "raw_keys", None) or []
+    raw_txt = ", ".join(str(k) for k in raw_keys[:4])
+    got = f" (이전 응답의 키 예: {raw_txt})" if raw_txt else ""
+    return (
+        "[이전 시도 수정 — 보기 키 불일치]\n"
+        f"이전 응답에서 {qid}의 확률 키가 보기와 맞지 않았습니다{got}.\n"
+        f"{qid}의 보기 문자열은 정확히 다음 {len(options)}개입니다:\n{listed}\n"
+        "각 확률의 키에 위 보기 문자열을 글자 그대로 쓰세요. "
+        "키를 새로 만들거나 다른 문항·다른 문항의 보기를 쓰지 마세요."
+    )
 
 
 def elicit_rows(ctx: GenerationContext, ptexts: list[str],
@@ -232,11 +264,20 @@ def _make_unmatched_check(questions: list[dict]):
                 _probs, unmatched = qtype.probs_from_elicited(q, praw)
                 total = sum(float(v) for v in unmatched.values())
                 if total > UNMATCHED_MASS_THRESHOLD:
-                    raise ValueError(
+                    err = ValueError(
                         f"문항 {q['id']}의 미매칭 질량 합이 {total:.3f}로 "
                         f"임계값 {UNMATCHED_MASS_THRESHOLD}을(를) 초과했습니다. "
                         "보기 키를 정확히 복사해 다시 시도해 주세요."
+                        + (f" (받은 키 예: "
+                           f"{', '.join(str(k) for k in list(unmatched)[:4])})"
+                           if unmatched else "")
                     )
+                    # 재시도 프롬프트에 정확한 보기 목록을 넣을 수 있게
+                    # 문항 정보를 오류에 실어 둔다 (_unmatched_feedback_note).
+                    err.question_id = q["id"]
+                    err.options = qtype.options_for(q)
+                    err.raw_keys = list(unmatched)[:6]
+                    raise err
     return check
 
 
