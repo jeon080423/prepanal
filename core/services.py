@@ -2208,6 +2208,7 @@ _APA_HEADER_RULE_SZ = 6       # 0.75pt — 머리글 아래 중간선
 _APA_CELL_MARGIN_TB = 80      # 셀 위·아래 여백 (dxa = 1/20pt, 약 0.14cm)
 _APA_CELL_MARGIN_LR = 110     # 셀 좌·우 여백
 _APA_TABLE_FONT_PT = 9.0      # 표 본문 글자 크기
+_APA_TABLE_WIDTH_CM = 15.5    # A4 본문 폭 — 표가 넘치지 않게
 _NUMERIC_HINTS = ("건수", "비율", "인원", "n", "N", "%", "명", "%p")
 
 
@@ -2367,6 +2368,40 @@ def _write_table_cell(cell, value, *, bold: bool = False,
     run.font.color.rgb = RGBColor.from_string(_APA_CHARCOAL)
 
 
+def _auto_column_widths(headers, rows,
+                        total_cm: float = _APA_TABLE_WIDTH_CM) -> list[float]:
+    """열 폭 자동 배분 — 긴 글자 열은 넓게, 짧은 숫자 열은 좌게.
+
+    보기를 8개까지 늘어놓는 교차분석 표에서 머리글이 '아파트/주\n택'처럼
+    좁게 꺾이는 것을 막는다(본문 폭을 넘지 않게, 최소 1.3cm).
+    """
+    ncols = len(headers)
+    if ncols <= 1:
+        return [total_cm] * ncols
+    weights: list[float] = []
+    for index, header in enumerate(headers):
+        texts = [str(header)] + [str(row[index]) for row in rows
+                                 if index < len(row) and row[index] is not None]
+        longest = max((len(text.strip()) for text in texts), default=1)
+        weights.append(min(max(longest, 3), 26))
+    scale = total_cm / sum(weights)
+    widths = [weight * scale for weight in weights]
+    for _ in range(3):                     # 최소폭을 보장하고 남은 폭을 다시 나눔
+        short = [i for i, width in enumerate(widths) if width < 1.3]
+        if not short:
+            break
+        deficit = sum(1.3 - widths[i] for i in short)
+        for index in short:
+            widths[index] = 1.3
+        others = [i for i in range(ncols) if i not in short]
+        pool = sum(widths[i] for i in others)
+        if not others or pool <= deficit:
+            break
+        for index in others:
+            widths[index] -= deficit * widths[index] / pool
+    return [round(width, 2) for width in widths]
+
+
 def _docx_table(doc, headers, rows, widths_cm=None, align=None):
     """APA(booktabs) 스타일 표 — 세로선·줄무늬 없이 가로 3선만.
 
@@ -2418,6 +2453,7 @@ def _docx_table(doc, headers, rows, widths_cm=None, align=None):
         tr_pr = row._tr.get_or_add_trPr()
         if tr_pr.find(qn("w:cantSplit")) is None:
             tr_pr.append(OxmlElement("w:cantSplit"))
+    widths_cm = widths_cm or _auto_column_widths(headers, rows)
     if widths_cm:
         for row in table.rows:
             for i, width in enumerate(widths_cm):
