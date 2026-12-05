@@ -211,6 +211,25 @@ def test_text_only_diagnostic_table_stays_left(documents):
     assert _alignment(table.rows[1].cells[4]).startswith("LEFT")   # 심각도
 
 
+def test_wide_crosstab_columns_fit_body_and_wrap_less():
+    """보기가 8개인 교차분석 표도 본문 폭 안에서 열 폭이 배분된다."""
+    from core.services import _auto_column_widths, _docx_table
+
+    headers = ["연령대", "n", "아파트/주택", "적금/예금", "주식", "땅/토지",
+               "잘 모르겠다(의견 유보)", "기타"]
+    rows = [["20대", "42", "23.8%", "19.0%", "28.6%", "2.4%", "9.5%", "16.7%"]]
+    widths = _auto_column_widths(headers, rows)
+    assert len(widths) == len(headers)
+    assert sum(widths) == pytest.approx(15.5, abs=0.15)
+    assert widths[-2] > widths[1]          # 긴 머리글 열이 숫자 열보다 넓다
+    assert min(widths) >= 1.3
+
+    doc = Document()
+    table = _docx_table(doc, headers, rows)
+    assert sum(float(c.width.cm) for c in table.rows[0].cells) \
+        == pytest.approx(15.5, abs=0.2)
+
+
 def test_explicit_alignment_override():
     from core.services import _docx_table
 
