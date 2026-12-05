@@ -9,9 +9,9 @@
     - 차트는 호출부가 넘긴 표 값(건수·비율)만 그린다 — 새 수치를 만들지 않는다.
       그래서 같은 표와 차트의 숫자가 항상 일치한다.
     - 브랜드 톤(딥틸 #176F68 · 민트 #39BCA7 · 다크 #17242C · 뉴트럴)만 쓴다.
-    - 한글 폰트는 저장소에 번들한 NanumGothic(``assets/fonts``)을 먼저 쓰고,
-      없으면 시스템 폰트(Nanum·Noto Sans CJK KR·맑은 고딕)를 찾는다. 그래서
-      Streamlit Cloud(리눅스)에서도 ``□□□``로 깨지지 않는다.
+    - 한글 폰트는 저장소에 번들한 Pretendard(``assets/fonts`` — Regular·Bold)를
+      먼저 쓰고, 없으면 시스템 폰트(Nanum·Noto Sans CJK KR·맑은 고딕)를 찾는다.
+      그래서 Streamlit Cloud(리눅스)에서도 ``□□□``로 깨지지 않는다.
     - 그릴 수 없는 입력(보기 1개 이하, 행 0개, 합계 0)은 ``None``을 돌려주고
       호출부는 그림을 넣지 않는다. 예외를 던지지 않는다.
 """
@@ -45,11 +45,11 @@ MAX_BAR_LABEL_CHARS = 18      # 가로 막대 y축 레이블 한 줄 길이
 MAX_LEGEND_LABEL_CHARS = 13   # 범례 레이블 한 줄 길이
 
 _FONT_DIR = Path(__file__).resolve().parents[1] / "assets" / "fonts"
-_BUNDLED_FONTS = ("NanumGothic-Regular.ttf",)
-_SYSTEM_FONT_KEYWORDS = ("nanumgothic", "nanumbarungothic", "notosanscjk",
-                         "notosanskr", "malgun")
-_FALLBACK_FAMILIES = ("NanumGothic", "NanumBarunGothic", "Noto Sans CJK KR",
-                      "Noto Sans KR", "Malgun Gothic")
+_BUNDLED_FONTS = ("Pretendard-Regular.ttf", "Pretendard-Bold.ttf")
+_SYSTEM_FONT_KEYWORDS = ("pretendard", "nanumgothic", "nanumbarungothic",
+                         "notosanscjk", "notosanskr", "malgun")
+_FALLBACK_FAMILIES = ("Pretendard", "NanumGothic", "NanumBarunGothic",
+                      "Noto Sans CJK KR", "Noto Sans KR", "Malgun Gothic")
 
 
 # ---------------------------------------------------------------------------
@@ -57,10 +57,22 @@ _FALLBACK_FAMILIES = ("NanumGothic", "NanumBarunGothic", "Noto Sans CJK KR",
 # ---------------------------------------------------------------------------
 @lru_cache(maxsize=1)
 def font_family() -> str:
-    """차트에 쓸 한글 폰트 패밀리 이름. 찾지 못하면 기본 sans-serif."""
+    """차트에 쓸 한글 폰트 패밀리 이름. 찾지 못하면 기본 sans-serif.
+
+    번들 Pretendard Regular·Bold를 모두 등록해야 굵은 글씨도 같은 패밀리로
+    그려진다(정적 TTF는 굵기별로 파일이 따로다).
+    """
     from matplotlib import font_manager
 
-    candidates: list[Path] = [_FONT_DIR / name for name in _BUNDLED_FONTS]
+    bundled = [_FONT_DIR / name for name in _BUNDLED_FONTS]
+    for path in bundled:
+        try:
+            if path.exists():
+                font_manager.fontManager.addfont(str(path))
+        except Exception:        # 번들 폰트 등록 실패는 다음 후보로
+            continue
+
+    candidates: list[Path] = list(bundled)
     try:
         for path in font_manager.findSystemFonts(fontext="ttf") + \
                 font_manager.findSystemFonts(fontext="otf"):
@@ -93,7 +105,9 @@ def _rc():
     """이 차트만의 rc 설정(폰트·마이너스) — 전역 rcParams를 바꾸지 않는다."""
     import matplotlib
 
-    with matplotlib.rc_context({"font.family": font_family(),
+    family = font_family()
+    with matplotlib.rc_context({"font.family": "sans-serif",
+                                "font.sans-serif": [family],
                                 "axes.unicode_minus": False}):
         yield
 

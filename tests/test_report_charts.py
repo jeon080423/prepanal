@@ -70,10 +70,47 @@ def _has_color(png: bytes, hex_color: str, tolerance: int = 12) -> bool:
 # ---------------------------------------------------------------------------
 # ③ 차트 자체
 # ---------------------------------------------------------------------------
-def test_font_is_korean_capable():
-    assert font_family() in ("NanumGothic", "NanumBarunGothic",
-                             "Noto Sans CJK KR", "Noto Sans KR",
-                             "Malgun Gothic", "sans-serif")
+def test_font_is_bundled_pretendard_with_regular_and_bold():
+    """차트 폰트 — 번들 Pretendard(Regular·Bold)가 실제로 잡힌다."""
+    from pathlib import Path
+
+    from matplotlib import font_manager
+
+    assert font_family() == "Pretendard"
+    regular = font_manager.findfont(
+        font_manager.FontProperties(family="Pretendard", weight="regular"))
+    bold = font_manager.findfont(
+        font_manager.FontProperties(family="Pretendard", weight="bold"))
+    assert Path(regular).name.startswith("Pretendard")
+    assert Path(bold).name.startswith("Pretendard")
+    assert Path(regular) != Path(bold)          # 굵은 글씨는 Bold 파일로
+
+
+def test_bundled_pretendard_files_exist():
+    from core.report_charts import _FONT_DIR
+
+    for name in ("Pretendard-Regular.ttf", "Pretendard-Bold.ttf",
+                 "OFL-Pretendard.txt"):
+        assert (_FONT_DIR / name).exists(), name
+
+
+def test_chart_rc_sets_pretendard_family():
+    import matplotlib
+
+    from core.report_charts import _rc
+
+    with _rc():
+        assert matplotlib.rcParams["font.sans-serif"][0] == "Pretendard"
+        assert matplotlib.rcParams["font.family"] == ["sans-serif"]
+
+
+def test_chart_renders_korean_without_missing_glyphs(recwarn):
+    png = distribution_bar_png([("오를 것이다", 2, 66.7),
+                                ("내릴 것이다", 1, 33.3)])
+    assert png
+    messages = [str(w.message) for w in recwarn]
+    assert not any("missing from font" in m or "Glyph" in m
+                   for m in messages), messages
 
 
 def test_distribution_chart_is_png_with_brand_colors_and_dpi():

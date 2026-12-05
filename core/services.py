@@ -1927,17 +1927,96 @@ def _question_type_label(qtype: str) -> str:
         return str(qtype or "")
 
 
+_REPORT_FONT = "Pretendard"     # 보고서·차트 공통 폰트 (assets/fonts 번들)
+
+
+def _set_rfonts(rpr, font_name: str = _REPORT_FONT) -> None:
+    """``w:rPr`` 하나의 폰트를 Pretendard로 바꾼다.
+
+    Word의 제목·표 스타일은 ``w:asciiTheme`` 같은 *테마* 폰트를 쓰기 때문에
+    ``w:ascii``만 바꿔서는 화면에 적용되지 않는다. 테마 속성을 지우고
+    ascii·hAnsi·eastAsia·cs 네 자리를 모두 같은 이름으로 채운다(한글 포함).
+    """
+    from docx.oxml.ns import qn
+
+    try:
+        rfonts = rpr.get_or_add_rFonts()
+    except AttributeError:               # 일반 lxml 요소로 읽힌 경우
+        rfonts = rpr.find(qn("w:rFonts"))
+        if rfonts is None:
+            from docx.oxml import OxmlElement
+            rfonts = OxmlElement("w:rFonts")
+            rpr.insert(0, rfonts)
+    for attr in ("w:asciiTheme", "w:hAnsiTheme", "w:eastAsiaTheme", "w:cstheme"):
+        if rfonts.get(qn(attr)) is not None:
+            del rfonts.attrib[qn(attr)]
+    for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
+        rfonts.set(qn(attr), font_name)
+
+
+def _apply_docx_fonts(doc, font_name: str = _REPORT_FONT) -> None:
+    """문서 전체(스타일·본문·표·머리글/바닥글)의 폰트를 Pretendard로 통일한다.
+
+    스타일 정의(docDefaults 포함)와 실제 run에 모두 적용해야 Word가 테마
+    폰트로 되돌리지 않는다. 문서를 저장하기 직전에 한 번 호출한다.
+    """
+    from docx.oxml.ns import qn
+
+    for rpr in doc.styles.element.iter(qn("w:rPr")):
+        _set_rfonts(rpr, font_name)
+    for style in doc.styles:
+        try:
+            if style.font is not None:
+                style.font.name = font_name
+        except Exception:            # 폰트가 없는 스타일은 건너뛴다
+            continue
+
+    paragraphs = list(doc.paragraphs)
+    for table in doc.tables:
+        for row in table.rows:
+            for cell in row.cells:
+                paragraphs.extend(cell.paragraphs)
+    for section in doc.sections:
+        for part in (section.header, section.footer,
+                     section.first_page_header, section.first_page_footer,
+                     section.even_page_header, section.even_page_footer):
+            try:
+                paragraphs.extend(part.paragraphs)
+            except Exception:
+                continue
+    for par in paragraphs:
+        for run in par.runs:
+            _set_rfonts(run._element.get_or_add_rPr(), font_name)
+
+
 def _setup_docx_document():
-    """보고서용 DOCX 문서 뼈대 (맑은 고딕 기본 폰트 — to_word_bytes와 동일)."""
+    """보고서용 DOCX 문서 뼈대 (Pretendard 기본 폰트 · 10pt)."""
     from docx import Document
     from docx.shared import Pt
-    from docx.oxml.ns import qn
+
     doc = Document()
-    style = doc.styles["Normal"]
-    style.font.name = "맑은 고딕"
-    style.font.size = Pt(10)
-    style.element.rPr.rFonts.set(qn("w:eastAsia"), "맑은 고딕")
+    doc.styles["Normal"].font.size = Pt(10)
+    _apply_docx_fonts(doc)
+    _apply_report_heading_style(doc)
     return doc
+
+
+def _apply_report_heading_style(doc) -> None:
+    """표지·제목을 논문식으로 단순하게 — 기본 템플릿의 파란 밑줄과 네이비를 지운다."""
+    from docx.oxml.ns import qn
+    from docx.shared import RGBColor
+
+    title = doc.styles["Title"]
+    p_pr = title.element.pPr
+    if p_pr is not None:                 # 표지 제목 아래 파란 가로선 제거
+        for borders in p_pr.findall(qn("w:pBdr")):
+            p_pr.remove(borders)
+    for name in ("Title", "Heading 1", "Heading 2", "Heading 3"):
+        try:
+            doc.styles[name].font.color.rgb = RGBColor.from_string(
+                _APA_CHARCOAL)
+        except (KeyError, AttributeError):
+            continue
 
 
 # ---------------------------------------------------------------------------
@@ -2117,33 +2196,224 @@ def _docx_cover(doc, title_text: str, df: pd.DataFrame, meta: dict | None,
     doc.add_paragraph()
 
 
-def _docx_table(doc, headers, rows, widths_cm=None):
-    """머리글 굵게 + 행 채우는 표 (스타일·정렬은 기존 보고서와 동일).
+# ---------------------------------------------------------------------------
+# APA(booktabs) 표 스타일 — 미국 학술 논문 표 모양 (이슈 #115)
+# ---------------------------------------------------------------------------
+# 세로선·줄무늬 없이 가로 3선만 쓴다.
+#   표 위·아래 = 굵은 실선(1.5pt) · 머리글 아래 = 중간선(0.75pt)
+#   데이터 행 사이 = 선 없음(셀 상하 여백으로 구분)
+_APA_CHARCOAL = "17242C"      # 머리글·본문 글자색 (다크 차콜)
+_APA_RULE_SZ = 12             # 1.5pt — 표 위·아래 굵은 선 (w:sz 단위 1/8pt)
+_APA_HEADER_RULE_SZ = 6       # 0.75pt — 머리글 아래 중간선
+_APA_CELL_MARGIN_TB = 80      # 셀 위·아래 여백 (dxa = 1/20pt, 약 0.14cm)
+_APA_CELL_MARGIN_LR = 110     # 셀 좌·우 여백
+_APA_TABLE_FONT_PT = 9.0      # 표 본문 글자 크기
+_NUMERIC_HINTS = ("건수", "비율", "인원", "n", "N", "%", "명", "%p")
 
-    머리글 행은 쪽이 넘어가도 반복되고, 각 행은 쪽 경계에서 쪼개지지 않는다.
+
+def _looks_numeric(value) -> bool:
+    """표 값이 숫자(건수·비율·인원)인지 — 쉼표·단위(%, 건, 명)는 허용."""
+    text = str("" if value is None else value).strip().replace(",", "")
+    if not text:
+        return False
+    return bool(re.fullmatch(r"-?\d+(?:\.\d+)?\s*(?:%|%p|건|명|개|점)?", text))
+
+
+def _is_numeric_header(header) -> bool:
+    text = str(header or "").strip()
+    return any(text == hint or hint in text for hint in _NUMERIC_HINTS)
+
+
+def _table_alignments(headers, rows, align=None) -> list[str]:
+    """열별 정렬 — 숫자 열은 오른쪽, 나머지는 왼쪽.
+
+    ``align``을 주면 그 값을 쓴다("left"/"right"/"center", 또는 l/r/c).
+    없으면 값의 과반이 숫자 모양인 열을 오른쪽 정렬로 본다.
     """
-    from docx.enum.table import WD_TABLE_ALIGNMENT
+    if align:
+        mapping = {"l": "left", "r": "right", "c": "center"}
+        return [mapping.get(str(a).lower(), str(a).lower()) for a in align]
+    result: list[str] = []
+    for index, header in enumerate(headers):
+        values = [row[index] for row in rows
+                  if index < len(row) and str(row[index]).strip()]
+        numeric = bool(values) and \
+            sum(1 for v in values if _looks_numeric(v)) * 2 >= len(values)
+        if not values:
+            numeric = _is_numeric_header(header)
+        result.append("right" if numeric else "left")
+    return result
+
+
+def _set_border_attrs(element, size: int | None) -> None:
+    """테두리 요소 하나에 실선/없음 속성을 넣는다."""
+    from docx.oxml.ns import qn
+
+    if not size:
+        element.set(qn("w:val"), "nil")
+        element.set(qn("w:sz"), "0")
+        element.set(qn("w:space"), "0")
+        element.set(qn("w:color"), "auto")
+        return
+    element.set(qn("w:val"), "single")
+    element.set(qn("w:sz"), str(size))
+    element.set(qn("w:space"), "0")
+    element.set(qn("w:color"), _APA_CHARCOAL)
+
+
+def _set_table_rules(table) -> None:
+    """표 테두리 — 위·아래 굵은 선만 남기고 세로선·행 사이 선은 없앤다."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    tbl_pr = table._tbl.tblPr
+    borders = tbl_pr.find(qn("w:tblBorders"))
+    if borders is None:
+        borders = OxmlElement("w:tblBorders")
+        tbl_pr.insert_element_before(
+            borders, "w:shd", "w:tblLayout", "w:tblCellMar", "w:tblLook",
+            "w:tblCaption", "w:tblDescription")
+    for edge, size in (("top", _APA_RULE_SZ), ("left", None),
+                       ("bottom", _APA_RULE_SZ), ("right", None),
+                       ("insideH", None), ("insideV", None)):
+        element = borders.find(qn(f"w:{edge}"))
+        if element is None:
+            element = OxmlElement(f"w:{edge}")
+            borders.append(element)
+        _set_border_attrs(element, size)
+
+    # 줄무늬(밴딩) 음영이 생길 자리를 맊는다 — 표 스타일이 없어도 방지.
+    look = tbl_pr.find(qn("w:tblLook"))
+    if look is None:
+        look = OxmlElement("w:tblLook")
+        tbl_pr.append(look)
+    for attr, value in (("w:firstRow", "1"), ("w:lastRow", "1"),
+                        ("w:firstColumn", "0"), ("w:lastColumn", "0"),
+                        ("w:noHBand", "1"), ("w:noVBand", "1")):
+        look.set(qn(attr), value)
+
+
+def _set_table_cell_margins(table) -> None:
+    """셀 상하 패딩 — 행 사이 선이 없어도 답답하지 않게."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    tbl_pr = table._tbl.tblPr
+    margins = tbl_pr.find(qn("w:tblCellMar"))
+    if margins is None:
+        margins = OxmlElement("w:tblCellMar")
+        tbl_pr.insert_element_before(
+            margins, "w:tblLook", "w:tblCaption", "w:tblDescription")
+    for edge, dxa in (("top", _APA_CELL_MARGIN_TB),
+                      ("left", _APA_CELL_MARGIN_LR),
+                      ("bottom", _APA_CELL_MARGIN_TB),
+                      ("right", _APA_CELL_MARGIN_LR)):
+        element = margins.find(qn(f"w:{edge}"))
+        if element is None:
+            element = OxmlElement(f"w:{edge}")
+            margins.append(element)
+        element.set(qn("w:w"), str(dxa))
+        element.set(qn("w:type"), "dxa")
+
+
+def _set_cell_bottom_rule(cell, size: int) -> None:
+    """셀 아래 테두리 — 머리글 아래 중간선, 표 마지막 행 굵은 선."""
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+
+    tc_pr = cell._tc.get_or_add_tcPr()
+    borders = tc_pr.find(qn("w:tcBorders"))
+    if borders is None:
+        borders = OxmlElement("w:tcBorders")
+        tc_pr.insert_element_before(
+            borders, "w:shd", "w:noWrap", "w:tcMar", "w:textDirection",
+            "w:tcFitText", "w:vAlign", "w:hideMark")
+    bottom = borders.find(qn("w:bottom"))
+    if bottom is None:
+        bottom = OxmlElement("w:bottom")
+        borders.append(bottom)
+    _set_border_attrs(bottom, size)
+
+
+def _clear_cell_shading(cell) -> None:
+    """셀 배경 음영 제거 — APA 표는 흰 배경."""
+    from docx.oxml.ns import qn
+
+    tc_pr = cell._tc.get_or_add_tcPr()
+    for shading in tc_pr.findall(qn("w:shd")):
+        tc_pr.remove(shading)
+
+
+def _write_table_cell(cell, value, *, bold: bool = False,
+                      align: str = "left") -> None:
+    """표 셀 하나에 글자를 넣는다 — 정렬·여백·글자색은 APA 규칙."""
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Pt, RGBColor
+
+    cell.text = ""
+    par = cell.paragraphs[0]
+    for stale in list(par.runs):        # 빈 run이 머리글을 굵기 없이 남기지 않게
+        stale._element.getparent().remove(stale._element)
+    par.alignment = {"right": WD_ALIGN_PARAGRAPH.RIGHT,
+                     "center": WD_ALIGN_PARAGRAPH.CENTER
+                     }.get(align, WD_ALIGN_PARAGRAPH.LEFT)
+    fmt = par.paragraph_format
+    fmt.space_before = Pt(0)
+    fmt.space_after = Pt(0)
+    fmt.line_spacing = 1.15
+    run = par.add_run("" if value is None else str(value))
+    run.bold = bold
+    run.font.size = Pt(_APA_TABLE_FONT_PT)
+    run.font.color.rgb = RGBColor.from_string(_APA_CHARCOAL)
+
+
+def _docx_table(doc, headers, rows, widths_cm=None, align=None):
+    """APA(booktabs) 스타일 표 — 세로선·줄무늬 없이 가로 3선만.
+
+    · 표 위·아래는 굵은 실선(1.5pt), 머리글 아래는 중간선(0.75pt),
+      데이터 행 사이에는 선을 긋지 않는다(셀 상하 여백으로 구분).
+    · 머리글은 굵게·다크 차콜(#17242C), 텍스트 열은 왼쪽, 숫자 열
+      (건수·비율·n·인원·%)은 오른쪽 정렬.
+    · 머리글 행은 쪽이 넘어가도 반복되고(tblHeader), 각 행은 쪽 경계에서
+      쪼개지지 않는다(cantSplit).
+    """
+    from docx.enum.table import WD_ALIGN_VERTICAL, WD_TABLE_ALIGNMENT
     from docx.oxml import OxmlElement
     from docx.oxml.ns import qn
     from docx.shared import Cm
 
+    headers = [str(h) for h in headers]
+    rows = [list(r) for r in rows]
+    aligns = _table_alignments(headers, rows, align)
+
     table = doc.add_table(rows=1, cols=len(headers))
-    table.style = "Light Grid Accent 1"
     table.alignment = WD_TABLE_ALIGNMENT.CENTER
-    for i, h in enumerate(headers):
+    table.autofit = False
+    _set_table_rules(table)
+    _set_table_cell_margins(table)
+
+    for i, heading in enumerate(headers):
         cell = table.rows[0].cells[i]
-        cell.text = str(h)
-        for par in cell.paragraphs:
-            for r in par.runs:
-                r.bold = True
+        _clear_cell_shading(cell)
+        _write_table_cell(cell, heading, bold=True, align=aligns[i])
+        cell.vertical_alignment = WD_ALIGN_VERTICAL.CENTER
+        _set_cell_bottom_rule(cell, _APA_HEADER_RULE_SZ)
     header = table.rows[0]._tr.get_or_add_trPr()
     if header.find(qn("w:tblHeader")) is None:
         header.append(OxmlElement("w:tblHeader"))
+
     for values in rows:
         cells = table.add_row().cells
         for i, value in enumerate(values):
             if i < len(cells):
-                cells[i].text = "" if value is None else str(value)
+                _clear_cell_shading(cells[i])
+                _write_table_cell(cells[i], value,
+                                  align=aligns[i] if i < len(aligns) else "left")
+                cells[i].vertical_alignment = WD_ALIGN_VERTICAL.TOP
+    if rows:                                     # 표 최하단 굵은 선
+        for cell in table.rows[-1].cells:
+            _set_cell_bottom_rule(cell, _APA_RULE_SZ)
+
     for row in table.rows:                       # 행이 쪽 경계에서 쪼개지지 않게
         tr_pr = row._tr.get_or_add_trPr()
         if tr_pr.find(qn("w:cantSplit")) is None:
@@ -2276,9 +2546,7 @@ class ExportService:
         차트는 표와 같은 값(건수·비율)만 그린다. 진단 이슈는 이 보고서에
         넣지 않고 '프리테스트 보고서'(`to_pretest_report_bytes`)로 분리했다.
         """
-        from docx import Document
         from docx.enum.text import WD_ALIGN_PARAGRAPH
-        from docx.oxml.ns import qn
         from docx.shared import Cm, Pt, RGBColor
 
         # 차트 라이브러리(matplotlib)는 보고서를 만들 때만 불러온다.
@@ -2289,11 +2557,7 @@ class ExportService:
             distribution_bar_png = None
             crosstab_stacked_png = None
 
-        doc = Document()
-        style = doc.styles["Normal"]
-        style.font.name = "맑은 고딕"
-        style.font.size = Pt(10)
-        style.element.rPr.rFonts.set(qn("w:eastAsia"), "맑은 고딕")
+        doc = _setup_docx_document()          # Pretendard 10pt
 
         _docx_cover(doc, _RESULT_REPORT_TITLE, df, meta,
                     subtitle="합성 응답 기반 사전 테스트 결과 정리")
@@ -2413,6 +2677,7 @@ class ExportService:
 
         # 방법론 안내
         _docx_methodology(doc)
+        _apply_docx_fonts(doc)               # 모든 run을 Pretendard로 (테마 폰트 덮어쓰기)
         buf = io.BytesIO()
         doc.save(buf)
         return buf.getvalue()
@@ -2444,16 +2709,10 @@ class ExportService:
 
         진단 이슈가 0건이어도 '전 문항 양호' 리포트를 정상 생성한다.
         """
-        from docx import Document
         from docx.enum.text import WD_ALIGN_PARAGRAPH
-        from docx.oxml.ns import qn
         from docx.shared import Cm, Pt, RGBColor
 
-        doc = Document()
-        style = doc.styles["Normal"]
-        style.font.name = "맑은 고딕"
-        style.font.size = Pt(10)
-        style.element.rPr.rFonts.set(qn("w:eastAsia"), "맑은 고딕")
+        doc = _setup_docx_document()          # Pretendard 10pt
 
         _docx_cover(doc, _PRETEST_REPORT_TITLE, df, meta,
                     subtitle="설문지 사전 진단(프리테스트) 결과 · 규칙 기반 진단")
@@ -2597,6 +2856,7 @@ class ExportService:
         doc.add_paragraph()
 
         _docx_methodology(doc)
+        _apply_docx_fonts(doc)               # 모든 run을 Pretendard로 (테마 폰트 덮어쓰기)
         buf = io.BytesIO()
         doc.save(buf)
         return buf.getvalue()
@@ -2616,8 +2876,6 @@ class ExportService:
         """
         from docx.shared import Pt, RGBColor
         from docx.enum.text import WD_ALIGN_PARAGRAPH
-        from docx.enum.table import WD_TABLE_ALIGNMENT
-        from docx.oxml.ns import qn
         from datetime import datetime
 
         questions = list(questions or [])
@@ -2652,30 +2910,19 @@ class ExportService:
             p = doc.add_paragraph()
             p.add_run(f"총 {len(rows)}건 (높음 {high}건, "
                       f"기타 {len(rows) - high}건)")
-            table = doc.add_table(rows=1, cols=4)
-            table.style = "Light Grid Accent 1"
-            table.alignment = WD_TABLE_ALIGNMENT.CENTER
-            headers = ["문항", "문제", "해결책", "심각도"]
-            for i, h in enumerate(headers):
-                cell = table.rows[0].cells[i]
-                cell.text = h
-                for par in cell.paragraphs:
-                    for r in par.runs:
-                        r.bold = True
-            for f in rows:
-                row = table.add_row().cells
-                row[0].text = f.get("문항", "")
-                row[1].text = f.get("문제", "")
-                row[2].text = f.get("해결책", "")
+            _docx_table(doc, ["문항", "문제", "해결책", "심각도"],
+                        [[f.get("문항", ""), f.get("문제", ""),
+                          f.get("해결책", ""), f.get("심각도", "")]
+                         for f in rows],
+                        widths_cm=[2.2, 5.2, 6.2, 1.9])
+            for row, f in zip(doc.tables[-1].rows[1:], rows):
                 sev = f.get("심각도", "")
-                row[3].text = sev
-                for par in row[3].paragraphs:
+                for par in row.cells[-1].paragraphs:
                     for r in par.runs:
                         r.bold = True
-                        if sev == "높음":
-                            r.font.color.rgb = RGBColor(0xCC, 0x00, 0x00)
-                        else:
-                            r.font.color.rgb = RGBColor(0xCC, 0x7A, 0x00)
+                        r.font.color.rgb = (RGBColor(0xCC, 0x00, 0x00)
+                                            if sev == "높음"
+                                            else RGBColor(0xCC, 0x7A, 0x00))
             doc.add_paragraph()
 
         # ③ 수정 설문지 초안 — 원본 문항을 그대로 싣고, 해당 finding이
@@ -2736,6 +2983,7 @@ class ExportService:
             "보기 문구를 실측 응답으로 최종 확인하세요.",
             style="List Bullet")
 
+        _apply_docx_fonts(doc)               # 모든 run을 Pretendard로 (테마 폰트 덮어쓰기)
         buf = io.BytesIO()
         doc.save(buf)
         return buf.getvalue()
