@@ -4309,6 +4309,33 @@ def step5():
                 else:
                     st.info(f"이렇게 고치세요: {f['해결책']}")
 
+    # 프리테스트(사전 진단) 보고서 — 진단만 담은 별도 Word 보고서 (이슈 #113).
+    # 이슈가 0건이어도 '전 문항 양호' 리포트를 만든다.
+    st.subheader("프리테스트 보고서")
+    st.caption(
+        SYNTH_LABEL + " 설문지 사전 진단 전용 보고서입니다. 개요·심각도/유형별 요약·"
+        "문항별 상세 진단(문제·원인·해결책)·문제 없는 문항·재테스트 안내가 담깁니다."
+    )
+    try:
+        _pretest_docx = export_service.to_pretest_report_bytes(
+            df,
+            meta=meta,
+            diagnostics=findings,
+            questions=store.get("questions") or [],
+        )
+    except Exception as _pretest_exc:
+        _pretest_docx = None
+        st.error(f"프리테스트 보고서 생성 실패: {_pretest_exc}")
+    if _pretest_docx:
+        st.download_button(
+            "프리테스트 보고서 (.docx)",
+            data=_pretest_docx,
+            file_name="pretest_diagnostic_report.docx",
+            mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            type="secondary",
+            key="download_pretest_report",
+        )
+
     # 개선된 설문지 초안 DOCX 다운로드 (Phase 2 워커 A·B 인터페이스).
     # 생성 버튼과 분리된 별도 동작이다. ExportService.to_improved_questionnaire_docx
     # (워커 B가 services.py에 추가)가 없으면 안내만 표시하고 넘어간다.
@@ -4383,20 +4410,24 @@ def step5():
             mime="text/csv",
         )
     with c3:
-        word_bytes = export_service.to_word_bytes(
+        result_bytes = export_service.to_result_report_bytes(
             df,
             meta=meta,
             diagnostics=store.get("diagnostics") or [],
             questions=store.get("questions") or [],
         )
         st.download_button(
-            "리포트 다운로드 (.docx)",
-            data=word_bytes,
-            file_name="pilot_diagnostic_report.docx",
+            "결과 보고서 (.docx)",
+            data=result_bytes,
+            file_name="survey_result_report.docx",
             mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             type="secondary",
+            key="download_result_report",
         )
-        st.caption("진단 리포트 + 핵심 소견·문항별 요약·교차분석이 함께 정리됩니다.")
+        st.caption(
+            "핵심 소견 + 문항별 응답 분포(표·차트) + 교차분석(표·차트)이 담깁니다. "
+            "진단 결과는 위 '프리테스트 보고서'에서 따로 받으세요."
+        )
 
     st.divider()
     if st.button("← 이전: 가상 응답 생성", on_click=lambda: goto(4)):

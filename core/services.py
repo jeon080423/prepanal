@@ -1912,7 +1912,8 @@ def report_highlights(df: pd.DataFrame, questions: list[dict] | None,
               if isinstance(f, dict) and f.get("심각도") not in ("높음",))
     if findings:
         out.append(f"진단에서 {len(findings)}건(높음 {high}건, 중간 {mid}건)이 "
-                   "보고되었습니다. 항목별 근거와 해결책은 아래 표에 있습니다.")
+                   "보고되었습니다. 항목별 근거와 해결책은 프리테스트 보고서에 "
+                   "정리했습니다.")
     else:
         out.append("진단에서 임계값을 넘은 문제는 보고되지 않았습니다.")
     return out
@@ -1939,9 +1940,275 @@ def _setup_docx_document():
     return doc
 
 
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# Word 보고서 (결과 보고서 · 프리테스트 보고서) — 이슈 #113
+# ---------------------------------------------------------------------------
+# 보고서는 두 가지로 나뉜다.
+#   · 결과 보고서  : 조사 결과(문항별 분포·연령대별 교차분석 + 차트) 중심
+#   · 프리테스트 보고서: 설문지 사전 진단(이슈 목록·해결책·재테스트 안내) 전용
+# 두 보고서는 같은 표·같은 수치를 쓰고, 차트는 표 값을 그대로 그린다.
+_RESULT_REPORT_TITLE = "조사 결과 보고서"
+_PRETEST_REPORT_TITLE = "설문지 프리테스트 진단 보고서"
+_CHART_WIDTH_CM = 15.5          # A4 본문 폭에 맞춘 그림 폭
+_SEVERITY_ORDER = ("높음", "중간", "참고", "낮음")
+
+# 진단 문제 문구 → 보고서용 진단 유형 (앞에서부터 먼저 맞는 것)
+_FINDING_TYPES = (
+    ("천장/바닥", "천장/바닥 효과 (응답 쏠림)"),
+    ("저분산", "저분산 (보기 미활용)"),
+    ("부실 주관식", "부실 주관식 응답"),
+    ("구조적 0", "보기 미출현 (구조적 0)"),
+    ("동일 응답 패턴", "동일 응답 패턴"),
+    ("앵커 불일치", "앵커 불일치"),
+    ("패널-모집단", "패널-모집단 분포 차이"),
+    ("교차쿼터", "교차쿼터 셀 편차"),
+    ("무응답", "무응답 과다"),
+)
+
+
+def finding_type_label(finding: dict) -> str:
+    """진단 결과 하나의 '진단 유형' 라벨 — 문제 문구에서 규칙으로 분류한다."""
+    problem = str((finding or {}).get("문제", "") or "")
+    for key, label in _FINDING_TYPES:
+        if key in problem:
+            return label
+    return problem.split("—")[0].strip() or "기타"
+
+
+def severity_counts(findings: list[dict]) -> list[tuple[str, int]]:
+    """심각도별 건수 — 알려진 순서(높음·중간·참고·낮음) 뒤에 나머지."""
+    counts: dict[str, int] = {}
+    for f in findings or []:
+        if not isinstance(f, dict):
+            continue
+        sev = str(f.get("심각도", "") or "미지정")
+        counts[sev] = counts.get(sev, 0) + 1
+    ordered = [(s, counts.pop(s)) for s in _SEVERITY_ORDER if s in counts]
+    ordered += sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+    return ordered
+
+
+def type_counts(findings: list[dict]) -> list[tuple[str, int]]:
+    """진단 유형별 건수 — 많은 유형부터."""
+    counts: dict[str, int] = {}
+    for f in findings or []:
+        if not isinstance(f, dict):
+            continue
+        label = finding_type_label(f)
+        counts[label] = counts.get(label, 0) + 1
+    return sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+
+
+def option_summary_rows(df: pd.DataFrame, qid: str) -> list[tuple[str, int, float]]:
+    """문항 분포의 ``(보기, 건수, 비율%)`` — 표와 차트가 같은 값을 쓰게 한다.
+
+    공란·결측은 '해당 없음' 하나로 합치고, 비율의 분모는 전체 응답자 수다.
+    """
+    if df is None or getattr(df, "empty", True) or qid not in df.columns:
+        return []
+    counts = df[qid].astype(str).value_counts()
+    total = len(df)
+    if not total:
+        return []
+    rows = [(str(v), int(c), int(c) / total * 100.0)
+            for v, c in counts.items() if not _is_blank_answer(v)]
+    blank = int(sum(c for v, c in counts.items() if _is_blank_answer(v)))
+    if blank:
+        rows.append(("해당 없음", blank, blank / total * 100.0))
+    return rows
+
+
+def profile_composition_rows(df: pd.DataFrame,
+                             max_values: int = 8) -> list[dict]:
+    """응답자 구성 — 프로필 축별 값·인원·비율(%). 축마다 상위 max_values개."""
+    if df is None or getattr(df, "empty", True):
+        return []
+    total = len(df)
+    rows: list[dict] = []
+    for dim in CROSSTAB_DIMENSIONS:
+        if dim not in df.columns or not df[dim].notna().any():
+            continue
+        vc = df[dim].fillna("(미상)").astype(str).value_counts()
+        name = dim.replace("프로필_", "")
+        for value, cnt in list(vc.items())[:max_values]:
+            rows.append({"축": name, "값": str(value), "건수": int(cnt),
+                         "비율": int(cnt) / total * 100.0})
+        rest = int(vc.iloc[max_values:].sum())
+        if rest:
+            rows.append({"축": name, "값": "기타", "건수": rest,
+                         "비율": rest / total * 100.0})
+    return rows
+
+
+def pretest_summary(df: pd.DataFrame, findings: list[dict],
+                    questions: list[dict]) -> dict:
+    """프리테스트 보고서 개요 — 총평 문장과 심각도·유형별 표."""
+    findings = [f for f in (findings or []) if isinstance(f, dict)]
+    questions = [q for q in (questions or []) if isinstance(q, dict)]
+    severity = severity_counts(findings)
+    types = type_counts(findings)
+    affected = [q for q in questions
+                if _findings_for_question(q, findings)]
+    if not findings:
+        verdict = ("전 문항 양호 — 진단 임계값을 넘는 문제가 발견되지 않았습니다. "
+                   "이 설문지는 본조사로 진행할 수 있습니다.")
+    else:
+        sev_text = "·".join(f"{s} {c}건" for s, c in severity)
+        verdict = (f"이슈 {len(findings)}건({sev_text})이 문항 {len(questions)}개 중 "
+                   f"{len(affected)}개에서 보고되었습니다. 아래 해결책을 반영한 뒤 "
+                   "2회차 프리테스트로 개선 여부를 확인하십시오.")
+    return {"총평": verdict, "심각도": severity, "유형": types,
+            "이슈 문항 수": len(affected)}
+
+
+def _docx_cover(doc, title_text: str, df: pd.DataFrame, meta: dict | None,
+                subtitle: str | None = None) -> None:
+    """표지 — 제목·생성일시·합성 표기·근거(문항/응답)."""
+    from datetime import datetime
+
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Pt, RGBColor
+
+    title = doc.add_heading(title_text, level=0)
+    title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    if subtitle:
+        p = doc.add_paragraph()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        run = p.add_run(subtitle)
+        run.font.size = Pt(10)
+        run.font.color.rgb = RGBColor(0x5A, 0x6E, 0x6B)
+
+    p = doc.add_paragraph()
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run = p.add_run(f"생성일시: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
+    run.font.size = Pt(9)
+    run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
+
+    p = doc.add_paragraph()
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run = p.add_run(_SYNTHETIC_LABEL)
+    run.bold = True
+    run.font.size = Pt(11)
+
+    p = doc.add_paragraph()
+    p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    run = p.add_run(_SYNTHETIC_NOTE)
+    run.font.size = Pt(9)
+    run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
+
+    if df is not None and not getattr(df, "empty", True):
+        qids = [str(c) for c in df.columns if not str(c).startswith("프로필_")]
+        p = doc.add_paragraph()
+        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        run = p.add_run(f"근거 — 문항 {len(qids)}개"
+                        + (f" ({', '.join(qids)})" if qids else "")
+                        + f", 응답 {len(df):,}건")
+        run.font.size = Pt(9)
+        run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
+    doc.add_paragraph()
+
+
+def _docx_table(doc, headers, rows, widths_cm=None):
+    """머리글 굵게 + 행 채우는 표 (스타일·정렬은 기존 보고서와 동일).
+
+    머리글 행은 쪽이 넘어가도 반복되고, 각 행은 쪽 경계에서 쪼개지지 않는다.
+    """
+    from docx.enum.table import WD_TABLE_ALIGNMENT
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Cm
+
+    table = doc.add_table(rows=1, cols=len(headers))
+    table.style = "Light Grid Accent 1"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    for i, h in enumerate(headers):
+        cell = table.rows[0].cells[i]
+        cell.text = str(h)
+        for par in cell.paragraphs:
+            for r in par.runs:
+                r.bold = True
+    header = table.rows[0]._tr.get_or_add_trPr()
+    if header.find(qn("w:tblHeader")) is None:
+        header.append(OxmlElement("w:tblHeader"))
+    for values in rows:
+        cells = table.add_row().cells
+        for i, value in enumerate(values):
+            if i < len(cells):
+                cells[i].text = "" if value is None else str(value)
+    for row in table.rows:                       # 행이 쪽 경계에서 쪼개지지 않게
+        tr_pr = row._tr.get_or_add_trPr()
+        if tr_pr.find(qn("w:cantSplit")) is None:
+            tr_pr.append(OxmlElement("w:cantSplit"))
+    if widths_cm:
+        for row in table.rows:
+            for i, width in enumerate(widths_cm):
+                if i < len(row.cells):
+                    row.cells[i].width = Cm(width)
+    return table
+
+
+def _docx_add_picture(doc, png: bytes | None, caption: str) -> bool:
+    """차트 PNG를 가운데 정렬로 넣고 작은 캡션을 붙인다. 실패하면 False."""
+    if not png:
+        return False
+    from docx.enum.text import WD_ALIGN_PARAGRAPH
+    from docx.shared import Cm, Pt, RGBColor
+
+    try:
+        par = doc.add_paragraph()
+        par.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        par.paragraph_format.keep_with_next = True   # 그림과 캡션은 같은 쪽에
+        par.add_run().add_picture(io.BytesIO(png), width=Cm(_CHART_WIDTH_CM))
+        cap = doc.add_paragraph()
+        cap.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        run = cap.add_run(caption)
+        run.font.size = Pt(8)
+        run.font.color.rgb = RGBColor(0x5A, 0x6E, 0x6B)
+        doc.add_paragraph()
+        return True
+    except Exception:           # 그림 삽입 실패가 보고서 생성을 막지 않는다
+        return False
+
+
+def methodology_items(note: str | None = None) -> list[str]:
+    """방법론 안내 문구를 항목 단위 문단으로 묶는다.
+
+    config.METHODOLOGY_NOTE는 한 항목 안에서도 줄바꿈이 들어 있어 그대로
+    나누면 문장 중간이 불릿으로 끊긴다. 번호(1.·2. …)와 대괄호 제목에서
+    새 항목을 시작하고, 이어지는 줄은 앞 항목에 붙인다.
+    """
+    lines = [ln.strip() for ln in str(note if note is not None
+                                      else METHODOLOGY_NOTE).split("\n")]
+    items: list[str] = []
+    for line in lines:
+        if not line:
+            continue
+        starts_new = bool(re.match(r"^\[?\d+\.", line)) or line.startswith("[")
+        if starts_new or not items:
+            items.append(line)
+        else:
+            items[-1] = f"{items[-1]} {line}"
+    return items
+
+
+def _docx_methodology(doc) -> None:
+    """방법론 안내 — 항목 단위 문단."""
+    doc.add_heading("방법론 안내", level=1)
+    for item in methodology_items():
+        doc.add_paragraph(item, style="List Bullet")
+
+
+def _docx_severity_table(doc, findings) -> None:
+    """심각도별 건수 표 (결과 보고서 요약용)."""
+    counts = severity_counts(findings)
+    _docx_table(doc, ["심각도", "건수"],
+                [[sev, f"{cnt}건"] for sev, cnt in counts],
+                widths_cm=[6, 6])
+
+
+# ---------------------------------------------------------------------------
 # 엑셀 출력
-# ----------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 class ExportService:
     @staticmethod
     def to_excel_bytes(df: pd.DataFrame, sheet_name: str = "가상응답",
@@ -1987,84 +2254,81 @@ class ExportService:
         return buf.getvalue()
 
     @staticmethod
-    def to_word_bytes(df: pd.DataFrame,
-                      meta: dict | None = None,
-                      diagnostics: list[dict] | None = None,
-                      questions: list[dict] | None = None) -> bytes:
-        """파일럿 진단 리포트를 Word(.docx)로 생성.
+    def to_result_report_bytes(df: pd.DataFrame,
+                               meta: dict | None = None,
+                               diagnostics: list[dict] | None = None,
+                               questions: list[dict] | None = None) -> bytes:
+        """조사 결과 보고서를 Word(.docx)로 생성한다 (이슈 #113).
 
-        구성: 제목·합성 표기 → 기본 정보 → **핵심 소견** → 진단 결과 →
-        개선 제안 → 문항별 응답 요약 → **교차분석**(프로필 축 1개) → 방법론 안내.
-        핵심 소견·교차분석은 규칙 기반(데이터 통계만)이다 — LLM을 부르지 않고
-        임계값을 넘지 않은 문제를 만들어 내지 않는다 (이슈 #97).
+        구성: 표지 → 기본 정보 → 프로젝트 개요 → **핵심 소견** →
+        **문항별 응답 분포**(표 + 가로 막대 차트) →
+        **교차분석 — 연령대별 응답**(표 + 100% 누적 막대 차트) → 방법론 안내.
 
+        차트는 표와 같은 값(건수·비율)만 그린다. 진단 이슈는 이 보고서에
+        넣지 않고 '프리테스트 보고서'(`to_pretest_report_bytes`)로 분리했다.
         """
         from docx import Document
-        from docx.shared import Pt, Cm, RGBColor
         from docx.enum.text import WD_ALIGN_PARAGRAPH
-        from docx.enum.table import WD_TABLE_ALIGNMENT
         from docx.oxml.ns import qn
-        from datetime import datetime
-        doc = Document()
+        from docx.shared import Cm, Pt, RGBColor
 
-        # 기본 폰트 설정
+        # 차트 라이브러리(matplotlib)는 보고서를 만들 때만 불러온다.
+        try:
+            from .report_charts import (crosstab_stacked_png,
+                                        distribution_bar_png)
+        except Exception:       # 라이브러리가 없어도 표만으로 보고서를 낸다
+            distribution_bar_png = None
+            crosstab_stacked_png = None
+
+        doc = Document()
         style = doc.styles["Normal"]
         style.font.name = "맑은 고딕"
         style.font.size = Pt(10)
         style.element.rPr.rFonts.set(qn("w:eastAsia"), "맑은 고딕")
 
-        # 제목
-        title = doc.add_heading("파일럿 테스트 진단 리포트", level=0)
-        title.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        _docx_cover(doc, _RESULT_REPORT_TITLE, df, meta,
+                    subtitle="합성 응답 기반 사전 테스트 결과 정리")
 
-        # 생성 일시
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = p.add_run(f"생성일시: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-        run.font.size = Pt(9)
-        run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
-
-        # 합성 표기 (Phase 2) — 표지 상단. 근거(문항/응답 ID)도 함께 표시한다.
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = p.add_run(_SYNTHETIC_LABEL)
-        run.bold = True
-        run.font.size = Pt(11)
-        p = doc.add_paragraph()
-        p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        run = p.add_run(_SYNTHETIC_NOTE)
-        run.font.size = Pt(9)
-        run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
-        if df is not None and not df.empty:
-            qids = [str(c) for c in df.columns
-                    if not str(c).startswith("프로필_")]
-            p = doc.add_paragraph()
-            p.alignment = WD_ALIGN_PARAGRAPH.CENTER
-            run = p.add_run(
-                f"근거 — 문항 {len(qids)}개"
-                + (f" ({', '.join(qids)})" if qids else "")
-                + f", 응답 {len(df)}건")
-            run.font.size = Pt(9)
-            run.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
-        doc.add_paragraph()  # 여백
-
-        # 메타 정보
+        # 기본 정보 (생성 조건)
         if meta:
             doc.add_heading("기본 정보", level=1)
-            table = doc.add_table(rows=1, cols=2)
-            table.style = "Light Grid Accent 1"
-            table.alignment = WD_TABLE_ALIGNMENT.CENTER
-            hdr = table.rows[0].cells
-            hdr[0].text = "항목"
-            hdr[1].text = "내용"
-            for k, v in meta.items():
-                row = table.add_row().cells
-                row[0].text = str(k)
-                row[1].text = str(v)
+            _docx_table(doc, ["항목", "내용"],
+                        [[str(k), str(v)] for k, v in meta.items()],
+                        widths_cm=[4, 12])
             doc.add_paragraph()
 
-        # 핵심 소견 (규칙 기반 — 데이터에서 계산한 값만) — 이슈 #97
+        questions = [q for q in (questions or []) if isinstance(q, dict)]
         _crosstab_dim = pick_crosstab_dimension(df) if df is not None else None
+        _answered = ([q for q in questions if q.get("id") in df.columns]
+                     if df is not None and not getattr(df, "empty", True)
+                     else [])
+
+        # 프로젝트 개요 — 응답 규모·문항 구성·분석 축
+        doc.add_heading("프로젝트 개요", level=1)
+        type_labels: dict[str, int] = {}
+        for q in questions:
+            label = _question_type_label(q.get("type"))
+            type_labels[label] = type_labels.get(label, 0) + 1
+        overview = [["응답 건수", f"{0 if df is None else len(df):,}건"],
+                    ["설문 문항 수", f"{len(questions)}개"
+                     + (f" (응답 데이터에 포함 {len(_answered)}개)"
+                        if questions else "")]]
+        if type_labels:
+            overview.append(["문항 유형",
+                             ", ".join(f"{k} {v}개"
+                                       for k, v in type_labels.items())])
+        overview.append(["교차분석 축",
+                         _crosstab_dim.replace("프로필_", "") if _crosstab_dim
+                         else "없음 (프로필 항목 미포함)"])
+        overview.append(["차트", "문항별 분포 가로 막대 · 교차분석 누적 막대"
+                        if distribution_bar_png else "표만 제공"])
+        if diagnostics:
+            overview.append(["진단 이슈",
+                             f"{len(diagnostics)}건 — 프리테스트 보고서 참조"])
+        _docx_table(doc, ["항목", "내용"], overview, widths_cm=[4, 12])
+        doc.add_paragraph()
+
+        # 핵심 소견 (규칙 기반 — 데이터에서 계산한 값만) — 이슈 #97
         _highlights = report_highlights(df, questions, diagnostics, _crosstab_dim)
         if _highlights:
             doc.add_heading("핵심 소견", level=1)
@@ -2072,154 +2336,258 @@ class ExportService:
                 doc.add_paragraph(line, style="List Bullet")
             doc.add_paragraph()
 
-        # 진단 결과
-        doc.add_heading("진단 결과", level=1)
-        findings = diagnostics or []
-        if not findings:
+        figure_no = 0
+
+        # 문항별 응답 분포 — 표 + 가로 막대 차트
+        if _answered:
+            doc.add_heading("문항별 응답 분포", level=1)
             p = doc.add_paragraph()
-            run = p.add_run("✅ 진단 결과: 문제가 발견되지 않았습니다. 설문지가 정상적으로 작동합니다.")
-            run.font.color.rgb = RGBColor(0x1B, 0x7A, 0x34)
-        else:
-            # 요약
-            high = sum(1 for f in findings if f.get("심각도") == "높음")
-            mid = len(findings) - high
-            p = doc.add_paragraph()
-            p.add_run(f"총 {len(findings)}건 발견 (높음 {high}건, 중간 {mid}건)")
-            table = doc.add_table(rows=1, cols=5)
-            table.style = "Light Grid Accent 1"
-            table.alignment = WD_TABLE_ALIGNMENT.CENTER
-            headers = ["문항", "문제", "근거", "해결책", "심각도"]
-            for i, h in enumerate(headers):
-                cell = table.rows[0].cells[i]
-                cell.text = h
-                for par in cell.paragraphs:
-                    for r in par.runs:
-                        r.bold = True
-            for f in findings:
-                row = table.add_row().cells
-                row[0].text = str(f.get("문항", ""))
-                row[1].text = str(f.get("문제", ""))
-                row[2].text = str(f.get("근거", ""))
-                row[3].text = str(f.get("해결책", ""))
-                sev = str(f.get("심각도", ""))
-                row[4].text = sev
-                # 심각도에 따라 색상
-                for par in row[4].paragraphs:
-                    for r in par.runs:
-                        r.bold = True
-                        if sev == "높음":
-                            r.font.color.rgb = RGBColor(0xCC, 0x00, 0x00)
-                        else:
-                            r.font.color.rgb = RGBColor(0xCC, 0x7A, 0x00)
-
-            # 열 너비 조정
-            for row in table.rows:
-                row.cells[0].width = Cm(3)
-                row.cells[1].width = Cm(4)
-                row.cells[2].width = Cm(4)
-                row.cells[3].width = Cm(4)
-                row.cells[4].width = Cm(2)
-        doc.add_paragraph()
-
-        # 개선 제안 (Phase 2) — findings가 있을 때만 별도 섹션으로 붙인다.
-        # 각 항목은 문항 ID, 문제, 근거, 해결책을 포함한다.
-        if findings:
-            doc.add_heading("개선 제안", level=1)
-            table = doc.add_table(rows=1, cols=4)
-            table.style = "Light Grid Accent 1"
-            table.alignment = WD_TABLE_ALIGNMENT.CENTER
-            headers = ["문항", "문제", "근거", "해결책"]
-            for i, h in enumerate(headers):
-                cell = table.rows[0].cells[i]
-                cell.text = h
-                for par in cell.paragraphs:
-                    for r in par.runs:
-                        r.bold = True
-            for f in findings:
-                row = table.add_row().cells
-                row[0].text = str(f.get("문항", ""))
-                row[1].text = str(f.get("문제", ""))
-                row[2].text = str(f.get("근거", ""))
-                row[3].text = str(f.get("해결책", ""))
-            for row in table.rows:
-                row.cells[0].width = Cm(3)
-                row.cells[1].width = Cm(4)
-                row.cells[2].width = Cm(5)
-                row.cells[3].width = Cm(5)
-            doc.add_paragraph()
-
-        # 응답 요약 통계
-        if df is not None and not df.empty and questions:
-            doc.add_heading("문항별 응답 요약", level=1)
-            for q in questions:
+            run = p.add_run("표의 건수·비율과 각 차트의 값은 같은 집계입니다. "
+                            "비율의 분모는 전체 응답자 수이며, 답하지 않은 "
+                            "응답은 '해당 없음'으로 묶었습니다.")
+            run.font.size = Pt(9)
+            run.font.color.rgb = RGBColor(0x5A, 0x6E, 0x6B)
+            for q in _answered:
                 qid = q.get("id")
-                if qid not in df.columns:
+                rows = option_summary_rows(df, qid)
+                if not rows:
                     continue
-                doc.add_heading(q.get("text", qid), level=2)
-                vc = df[qid].astype(str).value_counts()
-                # 공란("")·결측 표기("nan")는 하나의 응답이 아니라 분기 스킵
-                # 등으로 답하지 않은 것이다 — 빈 라벨 행 대신 "해당 없음"
-                # 범주 하나로 합쳐 명시한다 (리뷰 필수 조치 4). 비율의
-                # 분모는 전체 응답자 수 그대로 둔다.
-                blank_total = int(sum(
-                    c for v, c in vc.items() if _is_blank_answer(v)))
-                summary_rows = [
-                    (str(v), c) for v, c in vc.items()
-                    if not _is_blank_answer(v)]
-                if blank_total:
-                    summary_rows.append(("해당 없음", blank_total))
-                table = doc.add_table(rows=1, cols=3)
-                table.style = "Light Grid Accent 1"
-                hdr = table.rows[0].cells
-                hdr[0].text = "응답"
-                hdr[1].text = "건수"
-                hdr[2].text = "비율"
-                for val, cnt in summary_rows:
-                    row = table.add_row().cells
-                    row[0].text = val
-                    row[1].text = str(cnt)
-                    row[2].text = f"{cnt/len(df)*100:.1f}%"
-                doc.add_paragraph()
+                _heading = doc.add_heading(q.get("text", qid), level=2)
+                _heading.paragraph_format.keep_with_next = True
+                _docx_table(doc, ["응답", "건수", "비율"],
+                            [[label, f"{cnt:,}", f"{pct:.1f}%"]
+                             for label, cnt, pct in rows],
+                            widths_cm=[9, 3, 3])
+                if distribution_bar_png is not None:
+                    png = distribution_bar_png(rows)
+                    if _docx_add_picture(
+                            doc, png,
+                            f"그림 {figure_no + 1}. {qid} 응답 분포 "
+                            f"(n={len(df):,}, 단위 %)"):
+                        figure_no += 1
+                else:
+                    doc.add_paragraph()
 
-        # 교차분석 — 프로필 축 하나 × 문항 (행 백분율). 이슈 #97.
-        if _crosstab_dim and df is not None and not df.empty and questions:
-            _answered = [q for q in questions
-                         if q.get("id") in df.columns]
-            if _answered:
-                doc.add_heading(
-                    f"교차분석 — {_crosstab_dim.replace('프로필_', '')}별 응답", level=1)
-                p = doc.add_paragraph()
-                run = p.add_run(
-                    "각 칸은 그 집단 안에서의 비율(%)입니다. 행의 합은 100이며, "
-                    "건수가 적은 집단은 해석에 주의해야 합니다.")
-                run.font.size = Pt(9)
-                for q in _answered:
-                    qid = q.get("id")
-                    options, rows = crosstab_by_dimension(df, qid, _crosstab_dim)
-                    if not rows:
-                        continue
-                    doc.add_heading(q.get("text", qid), level=2)
-                    table = doc.add_table(rows=1, cols=len(options) + 2)
-                    table.style = "Light Grid Accent 1"
-                    table.alignment = WD_TABLE_ALIGNMENT.CENTER
-                    hdr = table.rows[0].cells
-                    hdr[0].text = _crosstab_dim.replace("프로필_", "")
-                    hdr[1].text = "n"
-                    for i, opt in enumerate(options):
-                        hdr[2 + i].text = opt
-                    for r in rows:
-                        row = table.add_row().cells
-                        row[0].text = r["구분"]
-                        row[1].text = str(r["n"])
-                        for i, opt in enumerate(options):
-                            row[2 + i].text = f"{r['비율'].get(opt, 0.0):.1f}%"
+        # 교차분석 — 프로필 축 하나 × 문항 (행 백분율) + 누적 막대 차트
+        if _crosstab_dim and _answered:
+            dim_label = _crosstab_dim.replace("프로필_", "")
+            doc.add_heading(f"교차분석 — {dim_label}별 응답", level=1)
+            p = doc.add_paragraph()
+            run = p.add_run(
+                "각 칸은 그 집단 안에서의 비율(%)입니다. 행의 합은 100이며, "
+                "건수가 적은 집단은 해석에 주의해야 합니다. 차트는 같은 "
+                "비율을 100% 누적 막대로 그린 것입니다.")
+            run.font.size = Pt(9)
+            run.font.color.rgb = RGBColor(0x5A, 0x6E, 0x6B)
+            for q in _answered:
+                qid = q.get("id")
+                options, rows = crosstab_by_dimension(df, qid, _crosstab_dim)
+                if not rows:
+                    continue
+                _heading = doc.add_heading(q.get("text", qid), level=2)
+                _heading.paragraph_format.keep_with_next = True
+                _docx_table(
+                    doc, [dim_label, "n"] + list(options),
+                    [[r["구분"], str(r["n"])]
+                     + [f"{r['비율'].get(opt, 0.0):.1f}%" for opt in options]
+                     for r in rows])
+                if crosstab_stacked_png is not None:
+                    png = crosstab_stacked_png(options, rows,
+                                               dimension_label=dim_label)
+                    if _docx_add_picture(
+                            doc, png,
+                            f"그림 {figure_no + 1}. {qid} — {dim_label}별 응답 "
+                            "비율 (집단 내 100%)"):
+                        figure_no += 1
+                else:
                     doc.add_paragraph()
 
         # 방법론 안내
-        doc.add_heading("방법론 안내", level=1)
-        for line in METHODOLOGY_NOTE.strip().split("\n"):
-            if line.strip():
-                doc.add_paragraph(line.strip(), style="List Bullet")
+        _docx_methodology(doc)
+        buf = io.BytesIO()
+        doc.save(buf)
+        return buf.getvalue()
+
+    @staticmethod
+    def to_word_bytes(df: pd.DataFrame,
+                      meta: dict | None = None,
+                      diagnostics: list[dict] | None = None,
+                      questions: list[dict] | None = None) -> bytes:
+        """(호환용) ``to_result_report_bytes``와 같은 조사 결과 보고서.
+
+        이전 이름이며 호출부·테스트 호환을 위해 남긴다. 새 코드는
+        ``to_result_report_bytes`` 또는 ``to_pretest_report_bytes``를 쓴다.
+        """
+        return ExportService.to_result_report_bytes(
+            df, meta=meta, diagnostics=diagnostics, questions=questions)
+
+    @staticmethod
+    def to_pretest_report_bytes(df: pd.DataFrame,
+                                meta: dict | None = None,
+                                diagnostics: list[dict] | None = None,
+                                questions: list[dict] | None = None) -> bytes:
+        """설문지 프리테스트(사전 진단) 보고서를 Word(.docx)로 생성한다.
+
+        구성: 표지 → 1. 프리테스트 개요(문항 수·응답 규모·응답자 구성·총평)
+        → 2. 진단 결과 요약(심각도별·유형별 건수) → 3. 문항별 상세 진단
+        (문제·유형·근거(원인)·해결책) → 4. 문제 없는 문항·재테스트 안내
+        → 방법론 안내.
+
+        진단 이슈가 0건이어도 '전 문항 양호' 리포트를 정상 생성한다.
+        """
+        from docx import Document
+        from docx.enum.text import WD_ALIGN_PARAGRAPH
+        from docx.oxml.ns import qn
+        from docx.shared import Cm, Pt, RGBColor
+
+        doc = Document()
+        style = doc.styles["Normal"]
+        style.font.name = "맑은 고딕"
+        style.font.size = Pt(10)
+        style.element.rPr.rFonts.set(qn("w:eastAsia"), "맑은 고딕")
+
+        _docx_cover(doc, _PRETEST_REPORT_TITLE, df, meta,
+                    subtitle="설문지 사전 진단(프리테스트) 결과 · 규칙 기반 진단")
+        questions = [q for q in (questions or []) if isinstance(q, dict)]
+        findings = [f for f in (diagnostics or []) if isinstance(f, dict)]
+        summary = pretest_summary(df, findings, questions)
+
+        # 1. 프리테스트 개요
+        doc.add_heading("1. 프리테스트 개요", level=1)
+        type_labels: dict[str, int] = {}
+        for q in questions:
+            label = _question_type_label(q.get("type"))
+            type_labels[label] = type_labels.get(label, 0) + 1
+        intro = [["설문 문항 수", f"{len(questions)}개"]]
+        if type_labels:
+            intro.append(["문항 유형",
+                          ", ".join(f"{k} {v}개" for k, v in type_labels.items())])
+        intro.append(["응답 건수",
+                      f"{0 if df is None else len(df):,}건 (합성 응답 기반 사전 테스트)"])
+        profile_rows = profile_composition_rows(df)
+        if profile_rows:
+            axes = list(dict.fromkeys(row["축"] for row in profile_rows))
+            intro.append(["응답자 구성", " · ".join(axes) + " (아래 표)"])
+        intro.append(["진단 방식",
+                      "규칙 기반 임계값 진단 — 데이터 통계만 사용(LLM 미사용, "
+                      "임계값을 넘지 않은 문제는 보고하지 않음)"])
+        intro.append(["진단 이슈", f"{len(findings)}건"
+                      + (f" (이슈 문항 {summary['이슈 문항 수']}개)"
+                         if findings else "")])
+        _docx_table(doc, ["항목", "내용"], intro, widths_cm=[4, 12])
+        doc.add_paragraph()
+
+        if profile_rows:
+            doc.add_heading("응답자 구성", level=2)
+            _docx_table(doc, ["구분", "값", "인원", "비율"],
+                        [[r["축"], r["값"], f"{r['건수']:,}", f"{r['비율']:.1f}%"]
+                         for r in profile_rows],
+                        widths_cm=[3, 7, 3, 3])
+            doc.add_paragraph()
+
+        doc.add_heading("진단 총평", level=2)
+        p = doc.add_paragraph()
+        run = p.add_run(summary["총평"])
+        run.bold = not findings
+        if not findings:
+            run.font.color.rgb = RGBColor(0x1B, 0x7A, 0x34)
+        doc.add_paragraph()
+
+        # 2. 진단 결과 요약
+        doc.add_heading("2. 진단 결과 요약", level=1)
+        if not findings:
+            p = doc.add_paragraph()
+            run = p.add_run("이슈 0건 — 모든 문항이 진단 임계값 안에 있습니다.")
+            run.font.color.rgb = RGBColor(0x1B, 0x7A, 0x34)
+            doc.add_paragraph()
+        else:
+            doc.add_heading("심각도별", level=2)
+            _docx_table(doc, ["심각도", "건수"],
+                        [[sev, f"{cnt}건"] for sev, cnt in summary["심각도"]]
+                        + [["합계", f"{len(findings)}건"]],
+                        widths_cm=[6, 6])
+            doc.add_paragraph()
+            doc.add_heading("유형별", level=2)
+            _docx_table(doc, ["진단 유형", "건수"],
+                        [[label, f"{cnt}건"] for label, cnt in summary["유형"]],
+                        widths_cm=[9, 3])
+            doc.add_paragraph()
+
+        # 3. 문항별 상세 진단
+        doc.add_heading("3. 문항별 상세 진단", level=1)
+        if not findings:
+            doc.add_paragraph("발견된 문제가 없어 상세 진단 항목이 없습니다.")
+            doc.add_paragraph()
+        else:
+            matched: list[dict] = []
+            for q in questions:
+                related = _findings_for_question(q, findings)
+                if not related:
+                    continue
+                matched += related
+                heading = q.get("text", q.get("id", ""))
+                _heading = doc.add_heading(
+                    f"{q.get('id', '')} · {heading}".strip(" ·"), level=2)
+                _heading.paragraph_format.keep_with_next = True
+                _docx_table(
+                    doc, ["진단 유형", "문제", "근거(원인)", "해결책", "심각도"],
+                    [[finding_type_label(f), str(f.get("문제", "")),
+                      str(f.get("근거", "")), str(f.get("해결책", "")),
+                      str(f.get("심각도", ""))] for f in related],
+                    widths_cm=[3, 3.6, 4.2, 4.2, 1.8])
+                for row, f in zip(doc.tables[-1].rows[1:], related):
+                    color = (RGBColor(0xCC, 0x00, 0x00)
+                             if str(f.get("심각도")) == "높음"
+                             else RGBColor(0xCC, 0x7A, 0x00))
+                    for par in row.cells[-1].paragraphs:
+                        for r in par.runs:
+                            r.bold = True
+                            r.font.color.rgb = color
+                doc.add_paragraph()
+
+            # 어떤 문항에도 매칭되지 않는 진단(전체·패널 구성 등)
+            rest = [f for f in findings if f not in matched]
+            if rest:
+                doc.add_heading("문항 공통 진단", level=2)
+                _docx_table(
+                    doc, ["진단 유형", "문제", "근거(원인)", "해결책", "심각도"],
+                    [[finding_type_label(f), str(f.get("문제", "")),
+                      str(f.get("근거", "")), str(f.get("해결책", "")),
+                      str(f.get("심각도", ""))] for f in rest],
+                    widths_cm=[3, 3.6, 4.2, 4.2, 1.8])
+                doc.add_paragraph()
+
+        # 4. 문제 없는 문항 + 재테스트 안내
+        doc.add_heading("4. 문제 없는 문항", level=1)
+        clean = [q for q in questions if not _findings_for_question(q, findings)]
+        if not questions:
+            doc.add_paragraph("문항 목록이 없어 판정할 수 없습니다.")
+        elif not clean:
+            doc.add_paragraph("없음 — 모든 문항에서 최소 1건의 이슈가 보고되었습니다.")
+        else:
+            for q in clean:
+                doc.add_paragraph(
+                    f"{q.get('id', '')} · {q.get('text', '')}".strip(" ·"),
+                    style="List Bullet")
+        doc.add_paragraph()
+
+        doc.add_heading("재테스트 안내", level=2)
+        for line in (
+            "1회차 결과는 문제 탐지용입니다. 아래 순서로 고친 뒤 2회차를 돌려 "
+            "개선 여부를 비교하십시오.",
+            "1) 1단계에서 문제가 보고된 문항의 보기 구조(보기 수·균형·'모르겠다' "
+            "류 포함 여부)와 문항 문구를 수정합니다.",
+            "2) 같은 응답자 구성·같은 문항 수 조건으로 다시 생성해 2회차 진단을 "
+            "받습니다 (조건이 달라지면 1·2회차 비교가 성립하지 않습니다).",
+            "3) 같은 문제가 반복되면 보기 구조를 근본적으로 바꾸거나 문항을 "
+            "분리하는 것을 검토하십시오.",
+            "4) 이슈가 0건이면 본조사로 진행하고, 결과 보고서로 분포·교차분석을 "
+            "확인하십시오.",
+        ):
+            doc.add_paragraph(line, style="List Bullet")
+        doc.add_paragraph()
+
+        _docx_methodology(doc)
         buf = io.BytesIO()
         doc.save(buf)
         return buf.getvalue()
