@@ -104,6 +104,39 @@ def test_chart_rc_sets_pretendard_family():
         assert matplotlib.rcParams["font.family"] == ["sans-serif"]
 
 
+def test_font_family_drops_entries_for_deleted_font_files():
+    """번들 교체로 사라진 폰트가 캐시에 남아도 렌더링이 깨지지 않는다."""
+    from pathlib import Path
+
+    from matplotlib import font_manager
+
+    fake = font_manager.FontEntry(
+        fname="/nonexistent/assets/fonts/NanumGothic-Regular.ttf",
+        name="NanumGothic", style="normal", variant="normal",
+        weight=400, stretch="normal", size="scalable")
+    font_manager.fontManager.ttflist.append(fake)
+    font_family.cache_clear()
+    try:
+        assert font_family() == "Pretendard"
+        assert all(Path(entry.fname).exists()
+                   for entry in font_manager.fontManager.ttflist)
+    finally:
+        font_family.cache_clear()
+
+
+def test_chart_returns_none_when_rendering_fails(monkeypatch):
+    """렌더링 예외가 보고서 화면을 죽이지 않는다 — 그림만 생략."""
+    import core.report_charts as charts
+
+    def boom(fig):
+        raise FileNotFoundError("/gone/font.ttf")
+
+    monkeypatch.setattr(charts, "_save", boom)
+    assert charts.distribution_bar_png([("가", 2, 66.7), ("나", 1, 33.3)]) is None
+    rows = crosstab_by_dimension(_df(), "Q1", "프로필_연령대")[1]
+    assert charts.crosstab_stacked_png(["오를 것이다", "내릴 것이다"], rows) is None
+
+
 def test_chart_renders_korean_without_missing_glyphs(recwarn):
     png = distribution_bar_png([("오를 것이다", 2, 66.7),
                                 ("내릴 것이다", 1, 33.3)])

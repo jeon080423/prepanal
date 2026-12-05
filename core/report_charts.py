@@ -18,6 +18,7 @@
 
 from __future__ import annotations
 
+import functools
 import io
 import math
 import textwrap
@@ -63,6 +64,12 @@ def font_family() -> str:
     그려진다(정적 TTF는 굵기별로 파일이 따로다).
     """
     from matplotlib import font_manager
+
+    manager = font_manager.fontManager
+    # 번들 폰트를 바꾸면 matplotlib 폰트 캐시에 없어진 파일 경로가 남는다.
+    # 그대로 두면 렌더링 때 FT2Font가 FileNotFoundError를 내므로 먼저 걷어낸다.
+    manager.ttflist = [entry for entry in manager.ttflist
+                       if Path(entry.fname).exists()]
 
     bundled = [_FONT_DIR / name for name in _BUNDLED_FONTS]
     for path in bundled:
@@ -181,9 +188,25 @@ def _save(fig) -> bytes:
     return buf.getvalue()
 
 
+def _never_raises(func):
+    """차트 렌더링 예외가 보고서 생성을 막지 않게 — 실패하면 None.
+
+    폰트·렌더러 같은 실행 환경 문제로 차트 하나가 실패해도 표만으로
+    보고서를 내야 한다(모듈 계약: 예외를 던지지 않는다).
+    """
+    @functools.wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        except Exception:
+            return None
+    return wrapper
+
+
 # ---------------------------------------------------------------------------
 # ① 문항별 응답 분포 — 가로 막대
 # ---------------------------------------------------------------------------
+@_never_raises
 def distribution_bar_png(rows, *, max_pct: float | None = None) -> bytes | None:
     """문항별 응답 분포 가로 막대 차트를 PNG로 그린다.
 
@@ -245,6 +268,7 @@ def distribution_bar_png(rows, *, max_pct: float | None = None) -> bytes | None:
 # ---------------------------------------------------------------------------
 # ② 교차분석 — 프로필 축별 100% 누적 가로 막대
 # ---------------------------------------------------------------------------
+@_never_raises
 def crosstab_stacked_png(options, rows, *, dimension_label: str = "연령대"
                          ) -> bytes | None:
     """프로필 축별 교차분석을 100% 누적 가로 막대로 그린다.
