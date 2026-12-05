@@ -2622,8 +2622,14 @@ def _docx_table(doc, headers, rows, widths_cm=None, align=None,
     return table
 
 
-def _docx_add_picture(doc, png: bytes | None, caption: str) -> bool:
-    """차트 PNG를 가운데 정렬로 넣고 작은 캡션을 붙인다. 실패하면 False."""
+def _docx_add_picture(doc, png: bytes | None, caption: str,
+                      follow_table: bool = False) -> bool:
+    """차트 PNG를 가운데 정렬로 넣고 작은 캡션을 붙인다. 실패하면 False.
+
+    ``follow_table``이면 캡션 뒤 빈 문단을 넣지 않고 캡션을 다음 표와
+    묶는다(keep_with_next) — 배치가 '소제목 → 그래프 → 통계표'일 때
+    그림·캡션·표가 한 묶음으로 붙어 나오게 한다(피투 의견 ID 1013).
+    """
     if not png:
         return False
     from docx.enum.text import WD_ALIGN_PARAGRAPH
@@ -2639,7 +2645,11 @@ def _docx_add_picture(doc, png: bytes | None, caption: str) -> bool:
         run = cap.add_run(caption)
         run.font.size = Pt(8)
         run.font.color.rgb = RGBColor(0x5A, 0x6E, 0x6B)
-        doc.add_paragraph()
+        if follow_table:
+            cap.paragraph_format.keep_with_next = True   # 캡션 → 통계표
+            cap.paragraph_format.space_after = Pt(4)
+        else:
+            doc.add_paragraph()
         return True
     except Exception:           # 그림 삽입 실패가 보고서 생성을 막지 않는다
         return False
@@ -2775,9 +2785,14 @@ class ExportService:
         """조사 결과 보고서를 Word(.docx)로 생성한다 (이슈 #113 · #122).
 
         구성: 표지 → 기본 정보(프로젝트 개요 통합) → **핵심 소견** →
-        **문항별 응답 분포**(표 + 가로 막대 차트) →
-        **교차분석 — 연령대·성별·지역별 응답**(축마다 표 + 누적 막대 차트)
+        **문항별 응답 분포**(문항 소제목 → 가로 막대 차트 → 통계표) →
+        **교차분석 — 연령대·성별·지역별 응답**(소제목 → 누적 막대 차트 → 통계표)
         → 방법론 안내 → [부록] 방법론 상세.
+
+        문항 묶음의 배치 순서는 '소제목 → 그래프 → 통계표'다(피투 의견
+        ID 1013, 2026-12-05). 그림이 위로 올라가도 묶음이 페이지에서
+        찢어지지 않도록 소제목·그림·캡션·표를 keep_with_next로 잇고,
+        자리가 없으면 소제목에 페이지 나눔을 건다.
 
         차트는 표와 같은 값(건수·비율)만 그린다. 진단 이슈는 이 보고서에
         넣지 않고 '프리테스트 보고서'(`to_pretest_report_bytes`)로 분리했다.
@@ -2887,19 +2902,20 @@ class ExportService:
                 _heading.paragraph_format.keep_with_next = True
                 if broke:
                     _heading.paragraph_format.page_break_before = True
-                _docx_table(doc, ["응답", "건수", "비율"],
-                            [[label, f"{cnt:,}", f"{pct:.1f}%"]
-                             for label, cnt, pct in rows],
-                            widths_cm=[9, 3, 3], keep_with_next=True)
-                if distribution_bar_png is not None:
+                if distribution_bar_png is not None:      # 소제목 → 그래프 → 표
                     png = distribution_bar_png(rows)
                     if _docx_add_picture(
                             doc, png,
                             f"그림 {figure_no + 1}. {qid} 응답 분포 "
-                            f"(n={len(df):,}, 단위 %)"):
+                            f"(n={len(df):,}, 단위 %)",
+                            follow_table=True):
                         figure_no += 1
                 else:
                     doc.add_paragraph()
+                _docx_table(doc, ["응답", "건수", "비율"],
+                            [[label, f"{cnt:,}", f"{pct:.1f}%"]
+                             for label, cnt, pct in rows],
+                            widths_cm=[9, 3, 3])
 
         # 교차분석 — 데이터에 있는 프로필 축(연령대·성별·지역) 전부
         # (행 백분율) + 누적 막대 차트. 소표본(n<10) 행에는 † 표시.
@@ -2941,23 +2957,23 @@ class ExportService:
                 _heading.paragraph_format.keep_with_next = True
                 if broke:
                     _heading.paragraph_format.page_break_before = True
-                _docx_table(
-                    doc, [dim_label, "n"] + list(options),
-                    [[r["구분"],
-                      f"{int(r['n'])}{'†' if int(r['n']) < 10 else ''}"]
-                     + [f"{r['비율'].get(opt, 0.0):.1f}%" for opt in options]
-                     for r in rows],
-                    keep_with_next=True)
-                if crosstab_stacked_png is not None:
+                if crosstab_stacked_png is not None:      # 소제목 → 그래프 → 표
                     png = crosstab_stacked_png(options, rows,
                                                dimension_label=dim_label)
                     if _docx_add_picture(
                             doc, png,
                             f"그림 {figure_no + 1}. {qid} — {dim_label}별 응답 "
-                            "비율 (집단 내 100%)"):
+                            "비율 (집단 내 100%)",
+                            follow_table=True):
                         figure_no += 1
                 else:
                     doc.add_paragraph()
+                _docx_table(
+                    doc, [dim_label, "n"] + list(options),
+                    [[r["구분"],
+                      f"{int(r['n'])}{'†' if int(r['n']) < 10 else ''}"]
+                     + [f"{r['비율'].get(opt, 0.0):.1f}%" for opt in options]
+                     for r in rows])
 
         # 방법론 안내
         _docx_methodology(doc)

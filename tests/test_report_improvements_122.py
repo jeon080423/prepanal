@@ -112,12 +112,31 @@ def test_question_headings_carry_numbers(result_doc):
     assert "Q3. 만족도" in headings
 
 
-def test_distribution_table_keeps_with_next_chart(result_doc):
+def test_distribution_chart_sits_above_table(result_doc):
+    """ID 1013 — 문항 묶음은 소제목 → 그래프 → 통계표 순서다.
+
+    상세 검증은 ``tests/test_report_layout_order_1013.py``.
+    """
+    from docx.oxml.ns import qn
+    from docx.text.paragraph import Paragraph
+
     table = next(t for t in result_doc.tables
                  if t.rows[0].cells[0].text == "응답")
-    for cell in table.rows[-1].cells:
-        for paragraph in cell.paragraphs:
-            assert paragraph.paragraph_format.keep_with_next is True
+    before: list[str] = []
+    for child in result_doc.element.body.iterchildren():
+        if child is table._tbl:
+            break
+        if child.tag != qn("w:p"):
+            continue
+        paragraph = Paragraph(child, result_doc)
+        if child.findall(".//" + qn("w:drawing")):
+            before.append("picture")
+        elif paragraph.text.strip().startswith("그림 "):
+            before.append("caption")
+        elif paragraph.style.name.startswith("Heading"):
+            before.append("heading")
+    assert before[-2:] == ["picture", "caption"]        # 그림·캡션이 표보다 위
+    assert "heading" in before
 
 
 # ---------------------------------------------------------------------------
