@@ -73,6 +73,22 @@ def _options_block(options: list[str], kind: str, extra: str = "") -> str:
     return "\n".join(lines)
 
 
+def _strip_option_index(key: str) -> str:
+    """보기 목록의 번호 접두를 뗀다: "1) 매우 불만족" → "매우 불만족".
+
+    프롬프트가 보기를 `1) ... 2) ...` 번호 목록으로 제시하므로, 모델이
+    번호를 키에 붙여 돌려주는 일이 많다. 그 키는 숫자 보기(“0”~“9”)와
+    부분일치가 두 개 이상 걸려 모호해지고, 전 질량이 미매칭이 된다
+    (2026-12-05 서울대공원 Q26: "1) 매우 불만족", "2) 0" … 전부 미매칭).
+    번호 뒤에 실질 내용이 남을 때만 번호를 뗀다.
+    """
+    import re
+    match = re.match(r"^\s*(\d{1,3})\s*[\)\.\:]\s*(.+)$", str(key))
+    if not match:
+        return key
+    return match.group(2).strip() or key
+
+
 class QuestionType(ABC):
     name: str = ""            # 레지스트리 키 (예: "single")
     label: str = ""           # 한국어 표시명
@@ -157,6 +173,10 @@ class QuestionType(ABC):
             if mass < 0:
                 mass = 0.0
             key = _norm_key(raw_key)
+            # (0) 번호 접두 제거: "1) 매우 불만족" → "매우 불만족"
+            stripped = _strip_option_index(key)
+            if stripped:
+                key = _norm_key(stripped)
             # (a) 정확 일치
             if key in norm_opts:
                 probs[norm_opts[key]] = min(
