@@ -39,3 +39,19 @@ def test_app_core_import_surface():
     assert ProjectStore and PROJECT_STATE_KEYS and SheetsProjectStore
     assert callable(load_nemotron_extract)
     assert callable(nemotron_default_quotas)
+
+
+def test_app_core_ppi_import_surface():
+    """PPI 하이브리드 보정 UI가 core 공개 API로 가져오는 이름들 (#140·2단계)."""
+    from core import (assess_application_scope, estimate_table,
+                      format_estimate_summary, format_scope_advice,
+                      format_vulnerability_summary, parse_distribution,
+                      pilot_allocation, ppi_estimate,
+                      score_question_vulnerability)
+
+    for fn in (assess_application_scope, estimate_table,
+               format_estimate_summary, format_scope_advice,
+               format_vulnerability_summary, parse_distribution,
+               pilot_allocation, ppi_estimate,
+               score_question_vulnerability):
+        assert callable(fn)
