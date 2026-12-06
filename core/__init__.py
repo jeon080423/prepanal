@@ -24,6 +24,15 @@ from .providers import (AIProvider, PROVIDER_REGISTRY, UnknownProviderError,
 from .question_types import (QUESTION_TYPE_REGISTRY, QuestionType,
                              UnknownQuestionTypeError, get_question_type,
                              register_question_type)
+from .ppi_calibration import (VULNERABILITY_WEIGHTS, LEVEL_THRESHOLDS,
+                              Distribution as PpiDistribution,
+                              adaptive_lambda, assess_application_scope,
+                              estimate_table, format_estimate_summary,
+                              format_scope_advice,
+                              format_vulnerability_summary,
+                              parse_distribution, pilot_allocation,
+                              ppi_estimate, residual_variance_from_pairs,
+                              score_question_vulnerability)
 from .services import (ExportService, GenerationService, LearningService,
                        PdfQuestionnaireService, QuestionnaireService)
 from .store import MemoryStore, SessionStore, Store
@@ -56,6 +65,14 @@ __all__ = [
     "nemotron_default_quotas",
     "QuestionnaireService", "LearningService", "GenerationService",
     "ExportService", "PdfQuestionnaireService",
+    # PPI 하이브리드 보정 (2단계) — Distribution은 모델의 LearnedDist와
+    # 헷갈리지 않게 PpiDistribution 이름으로 노출한다.
+    "PpiDistribution", "parse_distribution", "ppi_estimate",
+    "adaptive_lambda", "residual_variance_from_pairs",
+    "score_question_vulnerability", "pilot_allocation",
+    "assess_application_scope", "estimate_table",
+    "format_estimate_summary", "format_vulnerability_summary",
+    "format_scope_advice", "VULNERABILITY_WEIGHTS", "LEVEL_THRESHOLDS",
     "Store", "MemoryStore", "SessionStore",
     # projects
     "ProjectStore", "PROJECT_STATE_KEYS", "SheetsProjectStore",
