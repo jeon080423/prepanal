@@ -160,7 +160,7 @@ def test_result_report_has_every_axis_and_small_n_marker(result_doc):
 
 def test_first_page_tables_are_merged(result_doc):
     headings = _headings(result_doc)
-    assert "기본 정보" in headings
+    assert "조사 개요" in headings
     assert "프로젝트 개요" not in headings      # 중복 표 제거
     labels = [r.cells[0].text for t in result_doc.tables for r in t.rows[1:]]
     assert labels.count("응답 건수") <= 1

@@ -43,6 +43,7 @@ CATEGORY_COLORS = (
 DPI = 200                     # 고해상도(보고서 인쇄 기준 150~200)
 FIGURE_WIDTH_IN = 6.6         # A4 본문 폭(약 15.5cm)에 맞춘 그림 폭
 MAX_BAR_LABEL_CHARS = 18      # 가로 막대 y축 레이블 한 줄 길이
+MAX_BAR_LABEL_LINES = 2       # 가로 막대 레이블 최대 줄 수(넘으면 …)
 MAX_LEGEND_LABEL_CHARS = 13   # 범례 레이블 한 줄 길이
 
 _FONT_DIR = Path(__file__).resolve().parents[1] / "assets" / "fonts"
@@ -134,6 +135,22 @@ def wrap_label(text: str, width: int = MAX_BAR_LABEL_CHARS,
         lines = lines[:max_lines]
         lines[-1] = lines[-1][:max(1, width - 1)] + "…"
     return "\n".join(lines)
+
+
+def label_lines(labels, width: int = MAX_BAR_LABEL_CHARS,
+                max_lines: int = MAX_BAR_LABEL_LINES) -> int:
+    """가로 막대 y축 레이블이 차지하는 총 줄 수 — 차트 높이 계산용.
+
+    ``distribution_bar_png``와 보고서의 페이지 나눔 추정
+    (``core/report_generator._chart_height_cm``)이 **같은 값**을 쓰도록
+    한곳에 둔다. 두 곳의 공식이 어긋나면 차트가 납작해져 레이블이 겹치거나,
+    반대로 빈 페이지가 생긴다.
+    """
+    total = 0
+    for label in labels or []:
+        text = wrap_label(label, width, max_lines)
+        total += max(1, text.count("\n") + 1)
+    return max(1, total)
 
 
 def _hex_to_rgb(color: str) -> tuple[int, int, int]:
@@ -233,7 +250,8 @@ def distribution_bar_png(rows, *, max_pct: float | None = None) -> bytes | None:
         x_max = peak * 1.05
     ticks = tuple(t for t in (0, 25, 50, 75, 100) if t <= x_max)
 
-    height = max(1.4, 0.36 * len(data) + 0.45)
+    lines = label_lines([label for label, _cnt, _pct in data])
+    height = max(1.4, 0.30 * lines + 0.55)
     with _rc():
         fig, ax = _new_figure(height)
         ypos = list(range(len(data)))
@@ -248,8 +266,10 @@ def distribution_bar_png(rows, *, max_pct: float | None = None) -> bytes | None:
         bars = ax.barh(ypos, values, color=colors, height=0.62,
                        edgecolor="white", linewidth=0.6)
         ax.set_yticks(ypos)
-        ax.set_yticklabels([wrap_label(label) for label, _, _ in data],
-                           fontsize=9, color=BRAND_DARK, linespacing=1.35)
+        ax.set_yticklabels(
+            [wrap_label(label, MAX_BAR_LABEL_CHARS, MAX_BAR_LABEL_LINES)
+             for label, _, _ in data],
+            fontsize=8.6, color=BRAND_DARK, linespacing=1.3)
         ax.invert_yaxis()
         _clean_axes(ax, x_max=x_max, ticks=ticks)
         for bar, (_, cnt, pct) in zip(bars, data):
@@ -331,5 +351,5 @@ def crosstab_stacked_png(options, rows, *, dimension_label: str = "연령대"
 __all__ = [
     "BRAND_TEAL", "BRAND_MINT", "BRAND_DARK", "DPI",
     "distribution_bar_png", "crosstab_stacked_png", "font_family",
-    "wrap_label",
+    "label_lines", "wrap_label",
 ]
