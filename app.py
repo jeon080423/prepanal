@@ -4293,7 +4293,21 @@ def _ppi_estimate_for_question(question: dict, synthetic, pilot_source, *,
             "table": estimate_table(estimate), "scope": scope}
 
 
-def _render_ppi_calibration(questions, df):
+def _ppi_result_key(project_id, qid: str, synthetic) -> str:
+    """보정 결과 캐시 키 — 프로젝트·문항·합성 분포 지문.
+
+    문항 id만으로 캐시하면 프로젝트를 옮겨도(Q1 등 id가 겹친다) 옛 보정
+    결과가 그대로 보인다. 숫자를 다루는 화면에서 조용한 오표시는 오판이
+    되므로, 프로젝트 id와 합성 분포 지문을 함께 키로 쓴다. 같은
+    프로젝트라도 결과를 다시 생성해 합성 분포가 바뀌면 지문이 달라져
+    옛 결과가 자동으로 무효가 된다.
+    """
+    payload = json.dumps(synthetic or {}, sort_keys=True, ensure_ascii=False)
+    digest = hashlib.md5(payload.encode("utf-8")).hexdigest()[:8]
+    return f"{project_id or '-'}|{qid}|{digest}"
+
+
+def _render_ppi_calibration(questions, df, project_id=None):
     """5단계 — PPI 하이브리드 보정 섹션.
 
     (1) 문항별 취약도·파일럿 배분 → (2) 문항 하나를 골라 인간 파일럿 분포를
@@ -4430,10 +4444,11 @@ def _render_ppi_calibration(questions, df):
                 payload["source_name"] = source_name
                 payload["label"] = selected_label
                 _results = dict(st.session_state.get("ppi_results") or {})
-                _results[qid] = payload
+                _results[_ppi_result_key(project_id, qid, synthetic_by_qid[qid])] = payload
                 st.session_state["ppi_results"] = _results
 
-    payload = (st.session_state.get("ppi_results") or {}).get(qid)
+    payload = (st.session_state.get("ppi_results") or {}).get(
+        _ppi_result_key(project_id, qid, synthetic_by_qid[qid]))
     if not payload:
         st.caption("파일럿 분포를 넣고 'PPI 보정 계산'을 누르면 표가 나타납니다.")
         return
@@ -4896,7 +4911,8 @@ def step5():
                 st.plotly_chart(fig, use_container_width=True)
 
     # PPI 하이브리드 보정 (2단계) — 합성 분포와 인간 파일럿을 대조한다.
-    _render_ppi_calibration(store.get("questions") or [], df)
+    _render_ppi_calibration(store.get("questions") or [], df,
+                            project_id=store.get("project_id"))
 
     st.subheader("다운로드")
     st.caption(SYNTH_LABEL + " 다운로드되는 파일은 합성 응답 데이터입니다. 실제 응답이 아닙니다.")

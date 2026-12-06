@@ -15,6 +15,8 @@
     ⑦ 적용선은 전체 마진과 교차 분석을 분리하고, 교차표에는 마진 보정을
        물려주지 않는다(flags.apply_ipf_crosstab == False).
     ⑧ 5단계가 실제로 이 섹션을 부르고, 섹션에 취약도·표·적용선 세 부분이 있다.
+    ⑨ 결과 캐시는 프로젝트와 합성 분포에 묶인다 — 프로젝트를 옮겨도 같은 id의
+       옛 보정 수치가 보이면 안 된다.
 """
 
 import pandas as pd
@@ -210,3 +212,27 @@ def test_step5_renders_ppi_section():
     assert "st.dataframe(" in section
     # 보고서 생성 구역(다른 작업이 만지는 파일)은 건드리지 않는다.
     assert "report_generator" not in src
+
+
+# ⑨ 결과 캐시 키 -----------------------------------------------------------
+def test_result_key_is_scoped_to_project_and_distribution():
+    synth = {"쿠팡": 10, "G마켓": 20}
+    key = app._ppi_result_key("proj-a", "Q1", synth)
+    assert key == app._ppi_result_key("proj-a", "Q1", {"G마켓": 20, "쿠팡": 10})
+    assert key.startswith("proj-a|Q1|")
+    # 프로젝트가 다르면 다른 키 — 다른 프로젝트의 보정 수치가 보이면 안 된다.
+    assert key != app._ppi_result_key("proj-b", "Q1", synth)
+    # 같은 프로젝트라도 문항이 다르거나 합성 분포가 바뀌면 옛 결과는 무효다.
+    assert key != app._ppi_result_key("proj-a", "Q2", synth)
+    assert key != app._ppi_result_key("proj-a", "Q1", {"쿠팡": 11, "G마켓": 20})
+    assert app._ppi_result_key(None, "Q1", synth).startswith("-|Q1|")
+
+
+def test_step5_passes_project_id_to_ppi_section():
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "app.py").read_text(
+        encoding="utf-8")
+    step5_body = src.split("def step5():", 1)[1].split(
+        "def _render_workflow_guide", 1)[0]
+    assert 'project_id=store.get("project_id")' in step5_body
