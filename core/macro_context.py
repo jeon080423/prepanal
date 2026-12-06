@@ -489,3 +489,33 @@ def summarize_macro_context(result: dict | None) -> str:
         detail = ", ".join(f"{entry['key']}: {entry['reason']}" for entry in skipped)
         parts.append(f"제외 {len(skipped)}({detail})")
     return " · ".join(parts)
+
+
+def fingerprint_block(
+    questions=None,
+    survey_month: str | None = None,
+    *,
+    enabled: bool = True,
+    respondent_mode: str = "adult",
+    root: str | Path | None = None,
+) -> str | None:
+    """체크포인트 지문에 넣는 거시 맥락 블록 — 생성·재개 **공용 규칙**.
+
+    13차에서 지문에 `macro_context_sha`(= 이 블록의 해시)를 넣으면서, 4단계
+    재개 판정(`app.py`)은 블록 없이 지문을 계산해 거시지표 ON 체크포인트가
+    **항상** "이전 생성 중단 기록이 현재 설정과 맞지 않아"로 판정됐다(680호
+    1,000명 14차 — 3회 모두 5~10분에 세션이 끊기고 재개 불가).
+
+    블록이 붙는 조건(청소년 모드 제외 · 토글 OFF · 주거·자산 키워드 2개 미만
+    · 스냅샷 없음/낡음)을 생성 경로(`core.services`의 `build()` 호출)와 같은
+    함수로 계산해, 두 경로가 같은 답을 내도록 한다.
+
+    반환: 블록 문자열, 또는 None(블록이 붙지 않음 → 지문에 키가 들어가지 않음).
+    """
+    result = build(
+        questions,
+        survey_month=survey_month,
+        enabled=bool(enabled) and str(respondent_mode) != "youth",
+        root=root,
+    )
+    return (result or {}).get("block")
