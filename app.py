@@ -194,6 +194,11 @@ from core import (QUESTION_TYPE_REGISTRY, PROVIDER_REGISTRY, ExportService, Gene
                   HybridProjectStore, StaleWriteError,
                   load_nemotron_extract, nemotron_default_quotas)
 from core.diagnostics import format_fallback_warning, model_switched
+from core import (assess_application_scope, estimate_table,
+                  format_estimate_summary, format_scope_advice,
+                  format_vulnerability_summary, parse_distribution,
+                  pilot_allocation, ppi_estimate,
+                  score_question_vulnerability)
 from core.macro_context import build as build_macro_context
 from core.macro_context import summarize_macro_context
 from core.party_balance import format_party_balance
@@ -4159,6 +4164,364 @@ def _render_results_kpi(df, findings, questions) -> None:
     )
 
 
+# ----------------------------------------------------------------------------
+# PPI 하이브리드 보정 (2단계 UI — core/ppi_calibration.py 배선)
+#
+# 무엇을 하는 화면인가: 합성 분포만으로 보고서를 내던 흐름에 소표본 인간
+# 파일럿(50~200명) 분포를 문항 하나씩 붙여 (1) 보기별 보정항·보정 후 추정치·
+# 95% CI·유효 표본을 표로 내고, (2) 파일럿을 붙이기 전에 문항별 LLM 취약도와
+# 배분 권고를 보여 주고, (3) 전체 마진 보정과 교차 분석의 적용선을 분리해
+# 경고한다. 계산은 모두 core/ppi_calibration.py의 순수 함수가 하고, 이
+# 파일은 입력을 모아 넘기고 결과를 그리는 역할만 한다.
+#
+# 보고서 생성 구역(core/services.py)은 다른 작업이 만지는 중이라 건드리지
+# 않는다. 결과 표·문단은 화면에서만 쓰고 보고서 연결은 그 작업 뒤에 한다.
+# ----------------------------------------------------------------------------
+PPI_SECTION_TITLE = "PPI 하이브리드 보정 (인간 파일럿 대조)"
+# PPI가 다루는 분포는 '응답자 1명이 한 보기를 고르는' 단일 응답 분포다.
+# 다중선택(multi)은 1인 다응답이라 보기 비율의 합이 1이 되지 않아 뺀다.
+PPI_DISTRIBUTION_TYPES = ("single", "likert")
+PPI_LEVEL_LABELS = {"ok": "적용 가능", "caution": "주의",
+                    "blocked": "적용 불가", "unknown": "미판정"}
+PPI_LEVEL_ICONS = {"ok": "✅", "caution": "⚠️",
+                   "blocked": "⛔", "unknown": "❔"}
+
+
+def _ppi_question_options(question: dict) -> list[str]:
+    """선택형 문항의 보기 목록(표시용). 보기를 얻지 못하면 빈 목록."""
+    try:
+        qtype = get_question_type(str(question.get("type") or "single"))
+    except Exception:
+        return []
+    if not getattr(qtype, "is_choice", False):
+        return []
+    try:
+        return [str(opt) for opt in qtype.options_for(question)]
+    except Exception:
+        raw = question.get("options")
+        return [str(opt) for opt in raw] if isinstance(raw, (list, tuple)) else []
+
+
+def _ppi_synthetic_distribution(df, qid: str) -> dict[str, int]:
+    """결과 DataFrame의 한 문항 응답 → 합성 분포({보기: 건수}).
+
+    무응답(빈 값·결측 표기)은 뺀다 — 합성 분포의 분모는 실제로 답한
+    응답자 수여야 파일럿 분포와 같은 축에서 비교된다.
+    """
+    from core.diagnostics import _is_missing_answer as _diag_is_missing
+
+    series = df[qid].astype(str)
+    answered = series[~series.map(_diag_is_missing)]
+    counts = answered.value_counts()
+    return {str(label): int(count) for label, count in counts.items()
+            if int(count) > 0}
+
+
+def _ppi_eligible_questions(questions, df) -> list[dict]:
+    """PPI 보정에 쓸 수 있는 문항 — 단일선택·척도이고 결과에 응답이 있는 문항.
+
+    다중선택·주관식은 1인 1보기 분포가 아니라 제외하고, 응답이 전부
+    무응답인 문항도 분포를 만들 수 없어 뺀다.
+    """
+    out: list[dict] = []
+    for question in questions or []:
+        if not isinstance(question, dict):
+            continue
+        qid = str(question.get("id") or "")
+        if not qid or qid not in df.columns:
+            continue
+        if str(question.get("type") or "") not in PPI_DISTRIBUTION_TYPES:
+            continue
+        if not _ppi_synthetic_distribution(df, qid):
+            continue
+        out.append(question)
+    return out
+
+
+def _ppi_cell_sizes(df, question: dict) -> dict | None:
+    """교차표 셀 크기 — 인구특성 축 × 보기 건수 (적용선 판정 입력).
+
+    보고서 교차분석과 같은 축(연령대·성별·지역)을 쓴다. 0건 셀도 넣는다 —
+    0건 셀은 '보고할 수 없는 셀'이라 판정에서 빠지면 안 된다.
+    """
+    from core.diagnostics import _is_missing_answer as _diag_is_missing
+    from core.services import crosstab_dimensions
+
+    qid = str(question.get("id") or "")
+    if qid not in df.columns:
+        return None
+    series = df[qid].astype(str)
+    answered = series[~series.map(_diag_is_missing)]
+    options = _ppi_question_options(question)
+    for label in answered.unique():
+        if str(label) not in options:
+            options.append(str(label))
+    if not options:
+        return None
+    cells: dict[str, dict[str, dict[str, int]]] = {}
+    for dim in crosstab_dimensions(df):
+        groups: dict[str, dict[str, int]] = {}
+        for group, sub in df.groupby(dim, dropna=False):
+            label = "(미상)" if pd.isna(group) else str(group)
+            values = series.loc[sub.index]
+            groups[label] = {opt: int((values == opt).sum()) for opt in options}
+        if groups:
+            cells[dim] = groups
+    return cells or None
+
+
+def _ppi_estimate_for_question(question: dict, synthetic, pilot_source, *,
+                               n_human: float | None = None,
+                               lam: float = 1.0,
+                               drop_labels=(),
+                               cell_sizes: dict | None = None,
+                               ci_level: float = 0.95) -> dict:
+    """파일럿 분포 입력 1건 → 보정 추정·표·적용선 판정 묶음 (순수 함수).
+
+    화면(Streamlit)을 모르는 순수 함수라 테스트가 그대로 부를 수 있다.
+    입력 해석 실패는 core가 `ValueError`로 알리므로 호출부가 화면에 옮긴다.
+    """
+    qid = str(question.get("id") or "")
+    human = parse_distribution(pilot_source, n=n_human,
+                               drop_labels=list(drop_labels),
+                               label=f"{qid} 인간 파일럿")
+    estimate = ppi_estimate(human, synthetic, lam=lam,
+                            drop_labels=list(drop_labels),
+                            ci_level=ci_level, question_id=qid)
+    scope = assess_application_scope(estimate, cell_sizes=cell_sizes)
+    return {"question_id": qid, "estimate": estimate,
+            "table": estimate_table(estimate), "scope": scope}
+
+
+def _render_ppi_calibration(questions, df):
+    """5단계 — PPI 하이브리드 보정 섹션.
+
+    (1) 문항별 취약도·파일럿 배분 → (2) 문항 하나를 골라 인간 파일럿 분포를
+    붙여 보정 → (3) 적용선 판정(전체 마진 vs 교차 분석) 순서로 보여 준다.
+    """
+    st.subheader(PPI_SECTION_TITLE)
+    st.caption(
+        SYNTH_LABEL + " 합성 분포와 소표본 인간 파일럿 분포를 대조해 보기별 "
+        "보정항을 차감한 추정치를 냅니다. 짝지어진 예측(같은 응답자에게 모델도 "
+        "돌린 자료)이 없으면 정확도(편향 제거)만 보정되고, 구간의 정밀도"
+        "(유효 표본)는 파일럿 표본 수를 넘지 않습니다."
+    )
+    eligible = _ppi_eligible_questions(questions, df)
+    if not eligible:
+        st.info(
+            "PPI 보정에 쓸 수 있는 문항이 없습니다. 단일선택·척도 문항으로 "
+            "가상 응답을 생성한 뒤 다시 보세요(다중선택·주관식은 1인 1보기 "
+            "분포가 아니라 대상에서 뺍니다)."
+        )
+        return
+    synthetic_by_qid = {str(q["id"]): _ppi_synthetic_distribution(df, str(q["id"]))
+                        for q in eligible}
+
+    # ① 취약도 진단 · 파일럿 배분 ---------------------------------------
+    with st.expander("① 문항별 LLM 취약도 진단 · 파일럿 배분 권고"):
+        st.caption(
+            "파일럿을 붙이기 전에 문항 구조만으로 LLM이 약할 문항을 점수화하고, "
+            "취약한 문항에 인간 표본을 더 배분합니다. 기준값은 벤치마크 수치가 "
+            "아니라 구조적 가정에서 정한 시작값입니다."
+        )
+        total_n = st.number_input(
+            "배분할 전체 파일럿 표본 수(명)", min_value=10, max_value=2000,
+            value=100, step=10, key="ppi_pilot_total_n",
+            help="설문 전체에 쓸 인간 파일럿 총원. 문항당 10~60명 범위로 나눕니다.",
+        )
+        try:
+            plan = pilot_allocation(eligible, distributions=synthetic_by_qid,
+                                    total_n=int(total_n))
+        except ValueError as exc:
+            st.error(f"배분 계산 실패: {exc}")
+            plan = None
+        if plan:
+            rows = []
+            for question in eligible:
+                _qid = str(question["id"])
+                diag = score_question_vulnerability(
+                    question, synthetic_by_qid.get(_qid))
+                summary_line = format_vulnerability_summary(diag)
+                top = (summary_line.split(" — ", 1)[1]
+                       if " — " in summary_line else "")
+                rows.append({
+                    "문항": f"{_qid}. {question.get('text', '')}",
+                    "취약도(0~100)": round(float(diag.get("score", 0.0)), 1),
+                    "등급": diag.get("level", ""),
+                    "배분(명)": int((plan.get("allocation") or {}).get(_qid, 0)),
+                    "주된 신호": top,
+                })
+            rows.sort(key=lambda r: r["취약도(0~100)"], reverse=True)
+            st.dataframe(pd.DataFrame(rows), use_container_width=True,
+                         hide_index=True)
+            st.caption(
+                f"배분 합계 {plan.get('allocated_n')}명 / 요청 {plan.get('total_n')}명 "
+                "· 취약도가 높을수록 많이 배분하고, 문항마다 최소 인원을 보장합니다."
+            )
+            for note in plan.get("notes") or []:
+                st.caption("· " + str(note))
+
+    # ② 인간 파일럿 분포 입력 → 보정 계산 --------------------------------
+    st.markdown("**② 인간 파일럿 분포로 보정 계산**")
+    labels = {f"{q['id']}. {q.get('text', '')}": str(q["id"]) for q in eligible}
+    selected_label = st.selectbox("보정할 문항", list(labels),
+                                  key="ppi_question_select")
+    qid = labels[selected_label]
+    question = next(q for q in eligible if str(q["id"]) == qid)
+    st.caption(
+        "형식: `보기,건수` 또는 `보기,비율(%)` — 머리글이 있어도 없어도 됩니다. "
+        "엑셀 표를 그대로 붙여넣어도 됩니다(탭 구분)."
+    )
+    method = st.radio("인간 파일럿 분포 입력 방식",
+                      ["CSV·표 붙여넣기", "파일 업로드"],
+                      horizontal=True, key="ppi_input_method")
+    with st.form("ppi_calibration_form"):
+        pasted = ""
+        uploaded = None
+        if method == "CSV·표 붙여넣기":
+            pasted = st.text_area(
+                "파일럿 분포", height=160, key="ppi_pilot_text",
+                placeholder="보기,건수\n잘하고 있다,12\n잘못하고 있다,30\n모름,8",
+            )
+        else:
+            uploaded = st.file_uploader(
+                "파일럿 분포 파일 (.csv, .tsv, .txt)",
+                type=["csv", "tsv", "txt"], key="ppi_pilot_file",
+            )
+        col_n, col_lam = st.columns(2)
+        with col_n:
+            n_human = st.number_input(
+                "파일럿 표본 수 (비율 % 입력일 때만)", min_value=0,
+                max_value=100000, value=0, step=10, key="ppi_n_human",
+                help="건수로 입력하면 비워 두세요(합계를 씁니다).",
+            )
+        with col_lam:
+            lam = st.slider(
+                "보정 강도 λ", min_value=0.0, max_value=1.0, value=1.0,
+                step=0.05, key="ppi_lambda",
+                help="1.0=파일럿과의 차이를 그대로 차감, 0=합성 분포 유지.",
+            )
+        drop_raw = st.text_input(
+            "분석에서 뺄 보기 (쉼표 구분)", value="", key="ppi_drop_labels",
+            placeholder="예: 무응답, 모름",
+        )
+        submitted = st.form_submit_button("PPI 보정 계산", type="primary")
+
+    if submitted:
+        source = pasted
+        source_name = "붙여넣은 표"
+        if method != "CSV·표 붙여넣기":
+            source = uploaded.read() if uploaded is not None else b""
+            source_name = getattr(uploaded, "name", "업로드 파일")
+        drop_labels = tuple(x.strip() for x in drop_raw.split(",") if x.strip())
+        if not source:
+            st.error("파일럿 분포를 붙여넣거나 파일을 올려 주세요.")
+        else:
+            try:
+                payload = _ppi_estimate_for_question(
+                    question, synthetic_by_qid[qid], source,
+                    n_human=(float(n_human) if n_human else None),
+                    lam=float(lam), drop_labels=drop_labels,
+                    cell_sizes=_ppi_cell_sizes(df, question),
+                )
+            except ValueError as exc:
+                st.error(f"보정 계산 실패: {exc}")
+            else:
+                payload["source_name"] = source_name
+                payload["label"] = selected_label
+                _results = dict(st.session_state.get("ppi_results") or {})
+                _results[qid] = payload
+                st.session_state["ppi_results"] = _results
+
+    payload = (st.session_state.get("ppi_results") or {}).get(qid)
+    if not payload:
+        st.caption("파일럿 분포를 넣고 'PPI 보정 계산'을 누르면 표가 나타납니다.")
+        return
+
+    estimate = payload.get("estimate") or {}
+    summary = estimate.get("summary") or {}
+    st.caption(f"입력: {payload.get('source_name', '')} · 문항 {payload.get('question_id')}")
+    m1, m2, m3, m4 = st.columns(4)
+    with m1:
+        st.metric("평균 오차(보정항)", f"{summary.get('mae_pp', 0.0):.1f}%p")
+    with m2:
+        st.metric(
+            "최대 보정항", f"{summary.get('max_abs_bias_pp', 0.0):+.1f}%p",
+            help=f"가장 크게 어긋난 보기: {summary.get('max_abs_bias_option') or '—'}",
+        )
+    with m3:
+        st.metric("95% CI 반폭(평균)", f"{summary.get('mean_ci_half_pp', 0.0):.1f}%p")
+    with m4:
+        _n_eff = summary.get("n_eff")
+        st.metric("유효 표본",
+                  "—" if _n_eff is None or _n_eff == float("inf")
+                  else f"{float(_n_eff):.0f}명")
+    st.dataframe(pd.DataFrame(payload.get("table") or []),
+                 use_container_width=True, hide_index=True)
+    st.caption(
+        "보정항은 '파일럿 − 합성'입니다. 신뢰구간은 보기별 좌표별 구간이라 "
+        "보기 구간을 더해도 100%가 되지 않습니다."
+    )
+    chart_rows = []
+    for row in estimate.get("rows") or []:
+        option = row["option"]
+        chart_rows.append({"보기": option, "구분": "합성", "비율": row["synthetic"]})
+        chart_rows.append({"보기": option, "구분": "파일럿", "비율": row["human"]})
+        chart_rows.append({
+            "보기": option, "구분": "보정 후",
+            "비율": (estimate.get("corrected") or {}).get(option, row["corrected"]),
+        })
+    fig = px.bar(pd.DataFrame(chart_rows), x="보기", y="비율", color="구분",
+                 barmode="group", text_auto=".1%",
+                 category_orders={"구분": ["합성", "파일럿", "보정 후"]})
+    fig.update_layout(height=320, margin=dict(t=10, b=10))
+    st.plotly_chart(fig, use_container_width=True)
+    if summary.get("advice"):
+        st.caption(str(summary["advice"]))
+    if estimate.get("warnings"):
+        st.warning("해석 주의 — " + " / ".join(str(w) for w in estimate["warnings"]))
+
+    # ③ 적용선 판정 — 전체 마진과 교차 분석의 분리 ------------------------
+    scope = payload.get("scope") or {}
+    st.markdown("**③ 적용선 판정 — 전체 마진과 교차 분석을 분리합니다**")
+    margin = scope.get("margin") or {}
+    crosstab = scope.get("crosstab") or {}
+    sc1, sc2 = st.columns(2)
+    with sc1:
+        st.write(
+            f"{PPI_LEVEL_ICONS.get(margin.get('level'), '')} 전체 분포: "
+            f"{PPI_LEVEL_LABELS.get(margin.get('level'), margin.get('level'))}"
+        )
+        for reason in margin.get("reasons") or []:
+            st.caption("· " + str(reason))
+    with sc2:
+        st.write(
+            f"{PPI_LEVEL_ICONS.get(crosstab.get('level'), '')} 교차 분석: "
+            f"{PPI_LEVEL_LABELS.get(crosstab.get('level'), crosstab.get('level'))}"
+        )
+        for reason in crosstab.get("reasons") or []:
+            st.caption("· " + str(reason))
+    st.caption(
+        "셀 크기는 현재 합성 결과의 인구특성×보기 건수로 계산했습니다"
+        "(인간 파일럿의 셀 크기를 알면 그 값으로 판정해야 합니다)."
+    )
+    if scope.get("recommendation"):
+        _recommend = "교차 분석: " + str(scope["recommendation"])
+        if crosstab.get("level") == "blocked":
+            st.error(_recommend)
+        elif crosstab.get("level") == "caution":
+            st.warning(_recommend)
+        else:
+            st.info(_recommend)
+    if not (scope.get("flags") or {}).get("apply_ipf_crosstab", True):
+        st.warning(
+            "전체 마진 보정값은 교차표 셀에 물려주지 않습니다 — "
+            "셀 값은 원자료 기준으로 보고하세요."
+        )
+    with st.expander("적용선 판정 문단 (보고서용)"):
+        st.text(format_scope_advice(scope))
+
+
 def step5():
 
 
@@ -4531,6 +4894,9 @@ def step5():
                 fig = px.bar(mdf, x="보기", y="비율", color="구분", barmode="group", text_auto=".1%")
                 fig.update_layout(height=300, margin=dict(t=10, b=10))
                 st.plotly_chart(fig, use_container_width=True)
+
+    # PPI 하이브리드 보정 (2단계) — 합성 분포와 인간 파일럿을 대조한다.
+    _render_ppi_calibration(store.get("questions") or [], df)
 
     st.subheader("다운로드")
     st.caption(SYNTH_LABEL + " 다운로드되는 파일은 합성 응답 데이터입니다. 실제 응답이 아닙니다.")
