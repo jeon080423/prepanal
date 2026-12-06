@@ -677,6 +677,7 @@ _SUMMARY_HEADING = "핵심 요약"
 _DIST_HEADING = "문항별 응답 분포"
 _CAUTION_HEADING = "해석 시 유의사항"
 _APPENDIX_META_HEADING = "[부록] 생성 조건 및 기술 정보"
+_PPI_APPENDIX_HEADING = "[부록] 인간 파일럿 대조 보정(PPI) 결과"
 _SUMMARY_MAX_ROWS = 18          # 핵심 요약 표에 실을 문항 수 상한
 _SHORT_TEXT_CHARS = 20          # 요약 표의 문항 문구 길이
 _SHORT_LABEL_CHARS = 18         # 요약 표의 보기 문구 길이
@@ -1289,6 +1290,123 @@ def _docx_generation_appendix(doc, meta: dict | None,
     _docx_table(doc, ["항목", "내용"], rows, widths_cm=[4, 12])
 
 
+def _normalize_ppi_results(ppi_results) -> list[dict]:
+    """PPI 보정 묶음을 보고서용 목록으로 정리한다 — 알맹이 없는 항목은 버린다.
+
+    ``ppi_results``는 5단계가 넘기는 보정 묶음 목록(또는 문항 id로 묶은
+    dict)이고, ``ppi_estimate`` 결과 dict를 그대로 넘겨도 받는다. 보정
+    계산이 하나도 없으면 빈 목록을 돌려준다 — 부르는 쪽은 이 빈 목록으로
+    'PPI 부록 없음'을 판단해 종전 보고서와 같은 출력을 낸다.
+    """
+    if not ppi_results:
+        return []
+    items = (list(ppi_results.values()) if isinstance(ppi_results, dict)
+             else list(ppi_results))
+    out: list[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        estimate = item.get("estimate")
+        if not isinstance(estimate, dict):      # ppi_estimate 결과를 바로 준 경우
+            estimate = item if item.get("rows") else {}
+        if not estimate.get("rows"):
+            continue
+        question = item.get("question")
+        out.append({
+            "question_id": str(item.get("question_id")
+                               or estimate.get("question_id") or ""),
+            "question": question if isinstance(question, dict) else {},
+            "estimate": estimate,
+            "scope": (item.get("scope")
+                      if isinstance(item.get("scope"), dict) else {}),
+        })
+    return out
+
+
+def _docx_ppi_appendix(doc, ppi_results) -> None:
+    """[부록] 인간 파일럿 대조 보정(PPI) 결과 — 문항별 보정표와 적용선 판정.
+
+    보기별로 합성·파일럿·보정항·보정 후 비율과 신뢰구간·유효 표본을 싣고,
+    전체 분포와 교차 분석의 적용선을 나눠 적는다. 계산된 보정이 하나도
+    없으면 아무것도 쓰지 않는다(``ppi_results=None``이면 종전과 동일).
+    """
+    items = _normalize_ppi_results(ppi_results)
+    if not items:
+        return
+    from .ppi_calibration import LEVEL_NAMES_KO, estimate_table
+
+    heading = doc.add_heading(_PPI_APPENDIX_HEADING, level=1)
+    heading.paragraph_format.page_break_before = True
+    _docx_note(doc, "이 부록은 합성 응답 분포를 소표본 인간 파일럿 분포와 "
+                    "대조해 보기별 보정항(파일럿 − 합성)을 계산한 결과입니다. "
+                    "'보정 후'는 합성 분포에 보정항을 더한 값이고, 신뢰구간은 "
+                    "보기별 좌표 구간이라 보기 구간을 더해도 100%가 되지 "
+                    "않습니다.")
+    for item in items:
+        estimate = item["estimate"]
+        summary = estimate.get("summary") or {}
+        question = item.get("question") or {}
+        qid = item["question_id"] or "문항"
+        title = f"{qid}. {question.get('text') or ''}".strip()
+        subheading = doc.add_heading(title or qid, level=2)
+        subheading.paragraph_format.keep_with_next = True
+
+        facts = []
+        if estimate.get("n_synthetic"):
+            facts.append(f"합성 {float(estimate['n_synthetic']):,.0f}명")
+        if estimate.get("n_human"):
+            facts.append(f"파일럿 {float(estimate['n_human']):,.0f}명")
+        if summary.get("lambda") is not None:
+            facts.append(f"보정 강도 λ={float(summary['lambda']):.2f}")
+        detail = [
+            f"평균 오차 {summary.get('mae_pp', 0.0):.1f}%p",
+            f"TVD {summary.get('tvd_pp', 0.0):.1f}%p",
+            f"최대 보정항 {summary.get('max_abs_bias_pp', 0.0):+.1f}%p"
+            f"('{summary.get('max_abs_bias_option') or '—'}')",
+            f"95% CI 반폭 평균 {summary.get('mean_ci_half_pp', 0.0):.1f}%p",
+        ]
+        sample_line = ("표본 — " + " · ".join(facts) + ". ") if facts else ""
+        _docx_note(doc, sample_line + " · ".join(detail))
+
+        table = estimate_table(estimate)
+        ci_label = next((key for key in (table[0] if table else {})
+                         if "CI" in str(key)), "95% CI")
+        headers = ["보기", "합성", "파일럿", "보정항(%p)", "보정 후",
+                   ci_label, "유효 n"]
+        rows = [[row.get("보기", ""), row.get("합성", ""),
+                 row.get("파일럿", ""), row.get("보정항(%p)", ""),
+                 row.get("보정 후", ""), row.get(ci_label, ""),
+                 row.get("유효 n", "")] for row in table]
+        _docx_table(doc, headers, rows,
+                    widths_cm=[4.3, 1.8, 1.8, 2.0, 1.9, 2.4, 1.3])
+        _docx_note(doc, "보정항은 '파일럿 − 합성'이고, '보정 후'는 합성 분포에 "
+                        "보정항을 반영한 비율입니다. '유효 n'은 그 보기 비율이 "
+                        "가지는 정밀도에 해당하는 표본 수입니다.")
+        if summary.get("advice"):
+            _docx_note(doc, str(summary["advice"]))
+
+        scope = item.get("scope") or {}
+        margin = scope.get("margin") or {}
+        crosstab = scope.get("crosstab") or {}
+        margin_label = LEVEL_NAMES_KO.get(margin.get("level"),
+                                          margin.get("level") or "판정 없음")
+        crosstab_label = LEVEL_NAMES_KO.get(crosstab.get("level"),
+                                            crosstab.get("level") or "판정 없음")
+        line = doc.add_paragraph()
+        line.paragraph_format.keep_with_next = True
+        run = line.add_run("적용선 판정 — ")
+        run.bold = True
+        line.add_run(f"전체 분포: {margin_label} · 교차 분석: {crosstab_label}")
+        for label, block in (("전체 분포", margin), ("교차 분석", crosstab)):
+            reasons = [str(reason) for reason in (block.get("reasons") or [])]
+            if reasons:
+                _docx_note(doc, f"{label}: " + " / ".join(reasons))
+        if scope.get("recommendation"):
+            _docx_note(doc, str(scope["recommendation"]))
+        _docx_note(doc, "전체 마진 보정값은 교차표 셀에 물려주지 않습니다 — "
+                        "교차표는 보정하지 않은 원자료 기준으로 보십시오.")
+
+
 # ---------------------------------------------------------------------------
 # APA(booktabs) 표 스타일 — 미국 학술 논문 표 모양 (이슈 #115)
 # ---------------------------------------------------------------------------
@@ -1744,7 +1862,9 @@ class ExportService:
                                meta: dict | None = None,
                                diagnostics: list[dict] | None = None,
                                questions: list[dict] | None = None,
-                               crosstab_dims: list[str] | None = None) -> bytes:
+                               crosstab_dims: list[str] | None = None,
+                               ppi_results: list[dict] | dict | None = None
+                               ) -> bytes:
         """조사 결과 보고서를 Word(.docx)로 생성한다 (이슈 #113 · #122 · 4번).
 
         구성: 표지 → 조사 개요(규모·표본 구성) → 핵심 요약(한눈에 보는
@@ -1769,6 +1889,12 @@ class ExportService:
         넣지 않고 '프리테스트 보고서'(`to_pretest_report_bytes`)로 분리했다.
         ``crosstab_dims``로 교차분석 축을 골라 넣을 수 있고(기본: 데이터에
         있는 축 전부), 연령대만 쓰려면 ``["프로필_연령대"]``를 넘긴다.
+
+        ``ppi_results``는 5단계에서 인간 파일럿 대조 보정(PPI)을 계산한
+        문항들의 묶음이다. 넘기면 [부록]에 문항별 보정표(합성·파일럿·보정항·
+        보정 후·신뢰구간·유효 표본)와 적용선 판정을 싣고 '해석 시 유의사항'에
+        PPI 한계를 한 줄 더한다. 넘기지 않거나 빈 값이면 부록도 유의사항도
+        쓰지 않아 종전 보고서와 출력이 같다(하위 호환).
         """
         from docx.shared import Pt, RGBColor
 
@@ -1788,6 +1914,7 @@ class ExportService:
         layout = _PageTracker(used_cm=12.0)    # 표지가 차지하는 높이
 
         questions = [q for q in (questions or []) if isinstance(q, dict)]
+        ppi_items = _normalize_ppi_results(ppi_results)
         _dims = crosstab_dimensions(df, crosstab_dims) if df is not None else []
         _crosstab_dim = _dims[0] if _dims else None
         _answered = ([q for q in questions if q.get("id") in df.columns]
@@ -1950,11 +2077,18 @@ class ExportService:
         caution_heading.paragraph_format.keep_with_next = True
         for line in summary_cautions(df, questions, _dims):
             doc.add_paragraph(line, style="List Bullet")
+        if ppi_items:
+            doc.add_paragraph(
+                "인간 파일럿 대조 보정(PPI) 결과는 파일럿 표본 수가 주는 "
+                "정밀도를 넘지 않습니다. 보정값은 전체 분포에만 적용했고, "
+                "교차표 셀에는 적용하지 않았습니다(부록 참조).",
+                style="List Bullet")
         doc.add_paragraph()
 
         # 6) 방법론 안내 → [부록] 방법론 상세 → [부록] 생성 조건
         _docx_methodology(doc)
         _docx_generation_appendix(doc, meta, _used_meta)
+        _docx_ppi_appendix(doc, ppi_items)
         _apply_docx_fonts(doc)               # 모든 run을 Pretendard로 (테마 폰트 덮어쓰기)
         buf = io.BytesIO()
         doc.save(buf)

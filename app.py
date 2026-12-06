@@ -4340,6 +4340,31 @@ def _ppi_result_key(project_id, qid: str, synthetic) -> str:
     return f"{project_id or '-'}|{qid}|{digest}"
 
 
+def _ppi_report_payloads(questions, df, project_id=None, stored=None):
+    """5단계에서 계산한 PPI 보정 결과 중 이 프로젝트·이 합성 분포의 것만.
+
+    결과 보고서에 넘길 묶음이다. 캐시 키가 프로젝트·문항·합성 분포 지문이라
+    다른 프로젝트나 다시 생성한 결과의 옛 수치가 보고서에 섞이지 않는다.
+    계산된 것이 없으면 None — 보고서는 PPI 부록 없이 종전과 같이 나온다.
+    """
+    if stored is None:
+        stored = st.session_state.get("ppi_results") or {}
+    if not stored or df is None:
+        return None
+    payloads = []
+    for question in _ppi_eligible_questions(questions, df):
+        qid = str(question.get("id") or "")
+        synthetic = _ppi_synthetic_distribution(df, qid)
+        payload = stored.get(_ppi_result_key(project_id, qid, synthetic))
+        if not payload:
+            continue
+        item = dict(payload)
+        item["question"] = question
+        item["synthetic_n"] = sum(synthetic.values())
+        payloads.append(item)
+    return payloads or None
+
+
 def _render_ppi_calibration(questions, df, project_id=None):
     """5단계 — PPI 하이브리드 보정 섹션.
 
@@ -4975,6 +5000,8 @@ def step5():
             meta=meta,
             diagnostics=store.get("diagnostics") or [],
             questions=store.get("questions") or [],
+            ppi_results=_ppi_report_payloads(
+                store.get("questions") or [], df, store.get("project_id")),
         )
         st.download_button(
             "결과 보고서 (.docx)",
@@ -4985,8 +5012,10 @@ def step5():
             key="download_result_report",
         )
         st.caption(
-            "핵심 소견 + 문항별 응답 분포(표·차트) + 교차분석(표·차트)이 담깁니다. "
-            "진단 결과는 위 '프리테스트 보고서'에서 따로 받으세요."
+            "조사 개요 · 핵심 요약 · 문항별 응답 분포(표·차트) · 교차분석(표·차트) "
+            "· 해석 시 유의사항이 담깁니다. 인간 파일럿 대조 보정(PPI)을 계산한 "
+            "문항은 [부록]에 함께 실립니다. 진단 결과는 위 '프리테스트 보고서'에서 "
+            "따로 받으세요."
         )
 
     st.divider()
