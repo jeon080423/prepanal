@@ -4,6 +4,15 @@
 
 ## 2026-12-06
 
+- **거시지표 ON 체크포인트 재개 불가 수정 — 재개 지문에 macro_block 누락 (2026-12-06, 이슈 #149, 브랜치 `pickle/149`)**
+  - 증상(팀방 #1048 피투 보고): 거시·주택시장 지표 ON 상태로 680호 비정치 1,000명 14차 본검증을 돌리면 세션이 33%·6%·6%에서 끊길 때마다 재개가 **항상** "이전 생성 중단 기록이 현재 설정과 맞지 않아"로 막혔다. 거시지표를 끄면 재개되지만 13·14차 300명이 켠 조건이라 비교가 깨진다.
+  - 원인: 지문 키 집합이 생성·재개에서 비대칭이었다. 생성(`core/services.py`의 `generate_responses`)은 `build_macro_context(...)["block"]`을 `build_checkpoint_fingerprint(macro_block=...)`에 넘겨 지문에 `macro_context_sha`가 들어가는데(13차), 4단계 재개 판정(`app.py`)은 `macro_block`을 넘기지 않아 같은 조건에서도 지문이 어긋났다.
+  - 조치 ①: `core/macro_context.fingerprint_block()` 신설 — 블록이 붙는 조건(청소년 모드 제외·토글 OFF·주거·자산 키워드 2개 미만·스냅샷 없음/낡음)을 생성과 재개가 **같은 함수**로 계산한다(재발 방지용 공용 규칙).
+  - 조치 ②: `app.py`의 재개 지문 계산을 `_checkpoint_fingerprint()`로 모아, 현재 store의 `macro_enabled`·`macro_survey_month`로 생성 때와 같은 블록을 넘긴다. 나머지 지문 입력(seed·모델·Nemotron 쿼터·학습 분포·페르소나 축)은 종전과 동일. 보고서 생성 구역(`core/services.py` 1780~3340)·`core/report_generator.py`는 손대지 않았다.
+  - 기대 동작: 거시지표 ON + 같은 기준월 → 재개 가능. 기준월 변경·토글 OFF → 종전대로 불일치(조건이 실제로 바뀐 경우라 옳은 판정). 주거·자산 문항이 아닌 설문·청소년 모드는 블록이 없어 기존 체크포인트가 헛되이 막히지 않는다.
+  - 테스트: 신규 `tests/test_checkpoint_macro_resume.py` 6건 — 실제 `GenerationService` 생성 경로로 체크포인트를 만들어 그 `fingerprint`와 앱 재개 지문이 **같은지** 비교(수정 전 코드면 실패), 월 변경·토글 OFF 불일치, 정치 설문·청소년 예외. 전체 **1345 passed, 1 failed**(base와 동일한 `test_nemotron` 데이터 파일 부재).
+  - 라이브: 피투의 ① 청소년 스트레스 60명(15:33~15:36) 종료 확인 후 PR #147과 함께 머지·재부팅.
+
 - **PPI 하이브리드 보정 UI 배선 — 5단계 섹션 (2026-12-06, 이슈 #144, 브랜치 `pickle/144`)**
   - 배경: 2단계 PPI 코어(`core/ppi_calibration.py`, #141)는 `main`에 있으나 앱에서 부를 화면이 없어 Python에서만 쓸 수 있었다. 실무자가 파일럿 CSV 한 장으로 보정 결과를 보려면 화면이 필요하다.
   - `core/__init__.py`: `ppi_estimate`·`parse_distribution`·`pilot_allocation`·`score_question_vulnerability`·`assess_application_scope`·`estimate_table`·`format_*`·`PpiDistribution`(=`Distribution` 별칭) 공개 API 등록.

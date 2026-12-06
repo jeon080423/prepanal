@@ -200,6 +200,7 @@ from core import (assess_application_scope, estimate_table,
                   pilot_allocation, ppi_estimate,
                   score_question_vulnerability)
 from core.macro_context import build as build_macro_context
+from core.macro_context import fingerprint_block as macro_fingerprint_block
 from core.macro_context import summarize_macro_context
 from core.party_balance import format_party_balance
 from core.youth_anchor import format_youth_direction, youth_direction_report
@@ -386,6 +387,49 @@ def _is_current_state_saved() -> bool:
         return _state_fingerprint(_current_state_snapshot()) == saved_fp
     except Exception:
         return False
+
+
+def _checkpoint_fingerprint(store, n, *, provider: str, model: str,
+                            persona_dims, respondent_mode: str,
+                            youth_variant: str,
+                            macro_enabled: bool = True,
+                            macro_survey_month: str | None = None) -> dict:
+    """4단계 재개 판정용 생성 조건 지문.
+
+    13차: 체크포인트 지문에 거시 맥락 블록 해시(`macro_context_sha`)가 들어간다.
+    생성 경로(`GenerationService.generate_responses`)와 **같은 규칙**으로 블록을
+    만들어 넘겨야 재개가 성립한다 — 이 블록이 빠지면 거시지표 ON 체크포인트는
+    조건이 그대로여도 지문이 어긋나 재개가 항상 막힌다(680호 1,000명 14차).
+    조건이 실제로 바뀌면(월 변경·토글 OFF) 종전대로 불일치로 판정한다.
+    """
+    from core.services import build_checkpoint_fingerprint
+    from config import DEFAULT_BATCH_SIZE
+    macro_block = macro_fingerprint_block(
+        store.get("questions"),
+        survey_month=macro_survey_month,
+        enabled=macro_enabled,
+        respondent_mode=respondent_mode,
+    )
+    return build_checkpoint_fingerprint(
+        store.get("questions"), int(n),
+        batch_size=DEFAULT_BATCH_SIZE, seed=store.get("gen_seed"),
+        provider_id=provider, model=model,
+        persona_source=store.get("persona_source") or "nemotron",
+        persona_dims=persona_dims,
+        learned=store.get("learned"),
+        transcripts=store.get("transcripts")
+        if store.get("use_precision") else None,
+        use_precision=store.get("use_precision"),
+        nemotron_quotas=store.get("nemotron_quotas"),
+        nemotron_count_quotas=(store.get("nemotron_count_quotas")
+                               if store.get("nemotron_quota_mode") == "count"
+                               else None),
+        nemotron_region_level=store.get("nemotron_region_level") or "region",
+        nemotron_facets=store.get("nemotron_facets"),
+        respondent_mode=respondent_mode,
+        youth_prompt_variant=youth_variant,
+        macro_block=macro_block,
+    )
 
 
 def _generation_inputs() -> tuple[str, str, dict | None]:
@@ -3871,8 +3915,8 @@ def step4():
     # 완료 배치의 응답 캐시를 함께 실으므로(이슈 #29) 세션이 끊겨
     # 재개해도 완료 배치를 LLM으로 다시 부르지 않는다. 캐시를 읽지
     # 못한 구 체크포인트만 cache_misses로 재호출이 기록된다.
-    from core.services import (build_checkpoint_fingerprint,
-                               checkpoint_matches, format_checkpoint_status)
+    from core.services import (checkpoint_matches,
+                               format_checkpoint_status)
     from config import DEFAULT_BATCH_SIZE
     _resume_cp = store.get("gen_checkpoint")
     if _resume_cp is None and store.get("project_id"):
@@ -3891,25 +3935,14 @@ def step4():
             pass
     _resume_ok = False
     if _resume_cp:
-        _resume_fp = build_checkpoint_fingerprint(
-            store.get("questions"), int(n),
-            batch_size=DEFAULT_BATCH_SIZE, seed=store.get("gen_seed"),
-            provider_id=provider, model=current_model(),
-            persona_source=store.get("persona_source") or "nemotron",
+        _resume_fp = _checkpoint_fingerprint(
+            store, int(n),
+            provider=provider, model=current_model(),
             persona_dims=_run_persona_dims,
-            learned=store.get("learned"),
-            transcripts=store.get("transcripts")
-            if store.get("use_precision") else None,
-            use_precision=store.get("use_precision"),
-            nemotron_quotas=store.get("nemotron_quotas"),
-            nemotron_count_quotas=(store.get("nemotron_count_quotas")
-                                   if store.get("nemotron_quota_mode") == "count"
-                                   else None),
-            nemotron_region_level=store.get("nemotron_region_level")
-            or "region",
-            nemotron_facets=store.get("nemotron_facets"),
             respondent_mode=_respondent_mode,
-            youth_prompt_variant=_youth_variant)
+            youth_variant=_youth_variant,
+            macro_enabled=_macro_enabled,
+            macro_survey_month=_macro_month)
         _resume_ok = checkpoint_matches(_resume_cp, _resume_fp)
         if _resume_ok:
             st.info("⏸️ " + format_checkpoint_status(_resume_cp))
