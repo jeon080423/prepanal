@@ -98,7 +98,7 @@ def test_word_report_contains_new_sections():
 
     doc = Document(io.BytesIO(data))
     headings = [p.text for p in doc.paragraphs if p.style.name.startswith("Heading")]
-    assert "핵심 소견" in headings
+    assert "핵심 요약" in headings
     assert any(h.startswith("교차분석") for h in headings)
     assert "방법론 안내" in headings
 

@@ -1715,10 +1715,11 @@ from .report_generator import (  # noqa: F401
     _SYNTHETIC_NOTE, _auto_column_widths, _chart_height_cm, _docx_table,
     _now_kst, _question_heading, _table_height_cm, clean_methodology_text,
     crosstab_by_dimension, crosstab_dimensions, finding_type_label,
-    is_ordinal_question, methodology_items, methodology_sections,
-    option_summary_rows, ordered_options, pick_crosstab_dimension,
-    pretest_summary, profile_composition_rows, report_highlights,
-    severity_counts, type_counts,
+    is_ordinal_question, key_result_rows, methodology_items,
+    methodology_sections, option_summary_rows, ordered_options,
+    pick_crosstab_dimension, pretest_summary, profile_composition_rows,
+    report_highlights, severity_counts, summary_cautions, summary_insights,
+    type_counts,
 )
 
 # ----------------------------------------------------------------------------

@@ -195,7 +195,7 @@ def test_result_report_embeds_chart_per_question_and_crosstab():
                 if p.style.name.startswith("Heading")]
     assert "문항별 응답 분포" in headings
     assert any(h.startswith("교차분석") for h in headings)
-    assert "핵심 소견" in headings and "방법론 안내" in headings
+    assert "핵심 요약" in headings and "방법론 안내" in headings
     # 문항 2개 × (분포 1 + 교차 축 2 — 연령대·성별) = 6장
     assert len(_images(doc)) == 6
     for png in _images(doc):
