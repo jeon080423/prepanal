@@ -152,3 +152,16 @@ def test_real_survey_case_is_on_both_pages():
     assert src.count("2026-12-06 서울대공원 만족도 조사 33문항") == 2
     assert src.count("12배치 모두 재시도 0회·미매칭 질량 0.000·유효 응답 100%") == 2
     assert src.count("Q31 '있음' 88.3%·Q39 '동의함' 85.0%") == 2
+
+
+def test_tilde_pair_is_escaped_so_paragraph_is_not_struck_out():
+    """'30~50%'와 '4~5%p'가 한 문단에 있으면 '~~' 취소선으로 파싱돼 문단이 그어진다.
+
+    라이브 대표성 페이지에서 실제로 문단 절반이 취소선으로 렌더링됐다(2026-12-06 확인).
+    '~' 앞에 백슬래시를 넣어 쌍을 끊는다 — 화면에는 '~' 그대로 나온다.
+    """
+    src = _source()
+    assert "30~50%에 머물러" not in src
+    assert "4~5%p 적습니다" not in src
+    assert src.count("30\\\\~50%에 머물러") == 1
+    assert src.count("4\\\\~5%p 적습니다") == 1
