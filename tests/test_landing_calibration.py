@@ -99,3 +99,56 @@ def test_14th_round_narrative_is_on_both_pages():
     assert src.count("1,000명 기준 685호 최저") == 2
     assert src.count("Q4 부동산 정책") == 2
     assert src.count("3.19%p") >= 2 and src.count("2.34%p") >= 2
+
+
+# 청소년 모드 표 — 장면 2단계(v8) 표준 확정 이후 회차 (2026-12-05 추가).
+YOUTH_ROWS = (
+    "| 1차 300명 | 9.2%p | 18.8%p | 4/5 | MAE·TVD 미달 (중앙값 압착) |",
+    "| A/B A안 60명 | 7.0%p | — | — | A안 선택 (최상위 질량 31.7%) |",
+    "| A300 300명 | 6.5%p | 13.3%p | 4/5 | MAE·TVD 미달 |",
+    "| 3.8-flash 60명 | 9.2%p | 19.1%p | 4/5 | MAE·TVD 미달 |",
+    "| 장면 2단계(v12) 300명 | 5.05%p | 10.5%p | 5/5 | 탈락 (MAE·안전선·질서선) |",
+    "| 장면 2단계(v8) 300명 | 4.23%p | 8.78%p | 5/5 | 탈락 (MAE 0.23%p·효과선 경계) |",
+    "| 장면 2단계(v8) 1,000명 | 4.21%p | 8.73%p | 5/5 | 탈락 (MAE 0.21%p·효과선·질서선 2/3) |",
+    "| 2026 청소년건강행태 300명 | 5.06%p | — | — | 참고 (별도 조사 5문항 · 4%p 내 2/5) |",
+)
+
+
+def test_youth_rounds_are_on_both_pages():
+    """청소년 표도 최신 회차(v12·v8 300/1,000명)와 타 조사 대조까지 두 페이지에 같이 있다."""
+    src = _source()
+    for row in YOUTH_ROWS:
+        assert src.count(row) == 2, row
+
+
+def test_youth_standard_variant_is_named():
+    """v8이 파라미터 없이 잡히는 표준 조(?ypv=SA)임이 두 페이지에 적힌다."""
+    src = _source()
+    assert src.count("표준 조는 장면 생성 2단계(v8·`?ypv=SA`, 파라미터 없이 기본)입니다.") == 2
+    assert src.count("청소년건강행태조사 5문항으로 다른 조사·문항 유형에도 대조") == 2
+
+
+def test_youth_verdict_is_not_dressed_up():
+    """v8이 4%p 선에 0.21~0.23%p 못 미쳐 공식 판정은 탈락임을 숨기지 않는다."""
+    src = _source()
+    assert src.count("0.21%p 못 미쳐") == 1
+    assert src.count("0.21~0.23%p 못 미치고") == 1
+    assert src.count("공식 판정은 탈락입니다(1순위 5/5·평균 TVD 8.73%p는 통과)") == 1
+    assert src.count("공식 판정은 여전히 탈락입니다") == 1
+    assert src.count("평균 MAE 5.06%p") == 1
+    assert src.count("5.06%p") >= 2
+
+
+def test_stale_youth_median_compression_verdict_is_gone():
+    """장면 2단계 이전에 쓰던 '아직 미달·다음 지렛대는 장면 생성 2단계' 문구는 지웠다."""
+    src = _source()
+    assert "청소년은 아직 미달입니다" not in src
+    assert "다음 지렛대는 장면 생성 2단계입니다" not in src
+
+
+def test_real_survey_case_is_on_both_pages():
+    """대형 실전 사례(서울대공원 33문항 60명)가 두 페이지에 같은 수치로 적힌다."""
+    src = _source()
+    assert src.count("2026-12-06 서울대공원 만족도 조사 33문항") == 2
+    assert src.count("12배치 모두 재시도 0회·미매칭 질량 0.000·유효 응답 100%") == 2
+    assert src.count("Q31 '있음' 88.3%·Q39 '동의함' 85.0%") == 2
