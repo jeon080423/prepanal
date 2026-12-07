@@ -205,3 +205,15 @@ def test_new_questionnaire_drops_old_ppi_results():
         encoding="utf-8")
     block = src.split("def _replace_questionnaire", 1)[1].split("def step1", 1)[0]
     assert '"ppi_results"' in block
+
+
+def test_restored_result_question_is_selected_by_default():
+    """새 세션에서 복원된 결과가 기본 선택(Q1) 뒤에 가려지지 않는다."""
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "app.py").read_text(
+        encoding="utf-8")
+    section = src.split("def _render_ppi_calibration(", 1)[1]
+    assert "_default_idx" in section
+    assert "index=_default_idx" in section
+    assert 'st.session_state.get("ppi_results")' in section

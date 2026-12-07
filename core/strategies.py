@@ -459,8 +459,10 @@ def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
     pure_cap = cap_for_level("낮음") if level == "낮음" else NO_CAP
     composite_cap = None
     target = None
+    base_cap = None
     if composite_labels(options):
-        composite_cap = composite_cap_for_level(level)
+        base_cap = composite_cap_for_level(level)
+        composite_cap = base_cap
         # 15차 — 정책 평가 문항(2점·재질문 없음)의 복합 라벨은 **실제 응답
         # 범주**다. 같은 실행에서 따로 추정한 문항별 유보 목표가 티어 상한보다
         # 크면, 상한이 목표 아래로 눌러 달성 가능한 실현 유보의 천장을 잠근다.
@@ -478,12 +480,11 @@ def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
         return probs, None
     capped, info = apply_reserve_cap(probs, options, pure_cap,
                                      composite_cap=composite_cap)
-    if info is not None and target is not None:
-        # 계상 — 5단계 상한 요약에서 목표 하한이 얼마나 걸렸는지 보이게 한다.
-        try:
-            info["목표 하한"] = round(float(target), 6)
-        except (TypeError, ValueError):
-            pass
+    if info is not None and target is not None and base_cap is not None \
+            and composite_cap > base_cap + 1e-12:
+        # 계상 — 목표 하한이 상한을 **실제로 올린** 경우만 남긴다. 목표가 티어
+        # 상한보다 낮아 아무것도 바뀌지 않은 건은 세지 않는다(오해 방지).
+        info["목표 하한"] = round(float(composite_cap), 6)
     log = getattr(ctx, "cap_log", None)
     if log is None:
         log = ctx.cap_log = []
