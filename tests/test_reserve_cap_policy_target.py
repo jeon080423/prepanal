@@ -137,6 +137,8 @@ def test_target_below_tier_cap_keeps_tier_cap():
     _capped, info = _apply_cap_for_respondent(ctx, POLICY_Q, _probs(), "보통")
 
     assert info["cap"] == pytest.approx(0.14)
+    # 목표가 상한을 올리지 않았으면 계상도 남기지 않는다(오해 방지).
+    assert "목표 하한" not in info
 
 
 # ⑤ 이 경로를 타지 않는 경우 ----------------------------------------------
