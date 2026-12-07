@@ -69,6 +69,47 @@ class StaleWriteError(RuntimeError):
             f"(이 세션이 불러온 시점: {self.base_at}).")
 
 
+def parse_saved_at(value) -> datetime | None:
+    """저장 시각 문자열 → datetime. 해석할 수 없으면 None.
+
+    구글 시트는 "2026-12-07 00:37"을 **날짜/시간 값**으로 저장하고, 읽을 때
+    "2026-12-07 0:37"처럼 한 자리 시로 다시 그려 줄 수 있다. 글자 그대로
+    비교하면 같은 시각도 "0:37" > "00:37"이 되어, 방금 저장한 세션이 다음
+    저장에서 자기 자신을 '다른 세션의 더 최근 저장'으로 오판한다(2026-12-07
+    PPI 보정 결과 저장이 이 오판으로 막혔다). 그래서 비교는 시각으로 한다.
+    """
+    text = str(value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S",
+                "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M:%S.%f",
+                "%Y-%m-%d %H:%M:%S.%f"):
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    # 한 자리 시·분·초("2026-12-07 0:37") — 직접 채운다.
+    import re
+    m = re.match(
+        r"^(\d{4})-(\d{1,2})-(\d{1,2})[ T](\d{1,2}):(\d{1,2})(?::(\d{1,2}))?",
+        text)
+    if not m:
+        return None
+    parts = [int(g) if g else 0 for g in m.groups()]
+    try:
+        return datetime(*parts[:6])
+    except ValueError:
+        return None
+
+
+def is_newer_saved_at(candidate, base) -> bool:
+    """candidate가 base보다 최신인가 — 시각으로 비교하고, 못 읽으면 글자 비교."""
+    c, b = parse_saved_at(candidate), parse_saved_at(base)
+    if c is not None and b is not None:
+        return c > b
+    return str(candidate or "") > str(base or "")
+
+
 def _json_safe(obj):
     """numpy 타입 등을 JSON 직렬화 가능하게 변환."""
     import numpy as np
