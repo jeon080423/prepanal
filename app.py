@@ -13,6 +13,7 @@ from pathlib import Path
 
 import hashlib
 import json
+import math
 
 import pandas as pd
 import plotly.express as px
@@ -269,6 +270,8 @@ def init_state():
     store.set_default("gen_cache", {})
     store.set_default("gen_checkpoint", None)  # 배치 재개용 체크포인트 (워커 D)
     store.set_default("gen_seed", None)  # 재개 시 같은 난수 순서를 위한 seed (워커 D)
+    # PPI 하이브리드 보정 결과 — 프로젝트에 저장돼 새 세션에서 복원된다.
+    store.set_default("ppi_results", {})
     store.set_default("project_id", None)
 
 
@@ -1593,6 +1596,9 @@ def _load_project_to_store(pid: str):
         # 그 경우 기준 인원 300명으로 표시하고, 4단계 입력 기본값은 30이다.
         "n": None,
         "provider": "gemini",
+        # PPI 보정 결과(5단계) — 저장된 것이 없으면 빈 dict로 복원해
+        # 다른 프로젝트의 보정 수치가 남지 않게 한다.
+        "ppi_results": {},
     }
     for k in PROJECT_STATE_KEYS:
         v = state.get(k)
@@ -3006,7 +3012,7 @@ def _replace_questionnaire(questions):
     store.set("questions", questions)
     st.session_state["questionnaire_revision"] = st.session_state.get("questionnaire_revision", 0) + 1
     for state_key in ("learned", "learned_file", "results_df", "gen_meta",
-                      "gen_estimation", "gen_execution"):
+                      "gen_estimation", "gen_execution", "ppi_results"):
         store.set(state_key, None)
 
 def step1():
@@ -4365,6 +4371,50 @@ def _ppi_report_payloads(questions, df, project_id=None, stored=None):
     return payloads or None
 
 
+def _ppi_jsonable(value):
+    """PPI 보정 결과를 저장 가능한 순수 JSON 값으로 바꾼다.
+
+    `ppi_estimate`는 유효 표본(`n_eff`)이 무한대인 경우가 있다. `json.dumps`는
+    `Infinity`를 쓰지만 그 값을 시트 문자열로 넣었다가 다른 도구가 읽으면 깨지기
+    쉽다. 무한대·NaN은 None으로 바꿔 둔다 — 화면은 None을 "—"로 그린다.
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _ppi_jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_ppi_jsonable(v) for v in value]
+    return value
+
+
+def _persist_ppi_results() -> tuple[bool, str]:
+    """5단계 PPI 보정 결과를 프로젝트에 영구 저장한다.
+
+    결과가 `st.session_state`에만 있으면 새로고침·재접속·프로젝트 재선택 뒤
+    5단계 표와 결과 보고서 [부록]이 사라진다. 계산 직후 프로젝트 저장 경로로
+    한 번 쏯아 두면, 다음 세션이 프로젝트를 열 때 자동 복원된다.
+
+    Returns:
+        (저장됨, 안내 문구). 저장하지 못해도 예외를 던지지 않는다 — 화면은
+        계산 결과를 그대로 보여 주고 안내만 남긴다.
+    """
+    if not store.get("project_id"):
+        return False, ("프로젝트에 연결되지 않아 이번 세션에만 남습니다. "
+                       "프로젝트를 저장한 뒤 다시 계산해 주세요.")
+    try:
+        _autosave_current_project()
+    except Exception:      # 저장 실패로 계산 결과를 잃지 않는다
+        pass
+    try:
+        if _is_current_state_saved():
+            return True, ("보정 결과를 프로젝트에 저장했습니다 — 새 세션에서도 "
+                          "그대로 복원됩니다.")
+    except Exception:
+        pass
+    return False, ("보정 결과를 프로젝트에 저장하지 못했습니다 — 위 '저장' "
+                   "버튼으로 다시 저장해 주세요(이번 세션에는 남아 있습니다).")
+
+
 def _render_ppi_calibration(questions, df, project_id=None):
     """5단계 — PPI 하이브리드 보정 섹션.
 
@@ -4499,11 +4549,19 @@ def _render_ppi_calibration(questions, df, project_id=None):
             except ValueError as exc:
                 st.error(f"보정 계산 실패: {exc}")
             else:
+                # 계산 결과를 화면 상태에 넣고, 프로젝트 저장 경로에도 바로
+                # 쏯는다 — 새 세션에서도 5단계 표와 보고서 [부록]이 복원된다.
+                payload = _ppi_jsonable(payload)
                 payload["source_name"] = source_name
                 payload["label"] = selected_label
                 _results = dict(st.session_state.get("ppi_results") or {})
                 _results[_ppi_result_key(project_id, qid, synthetic_by_qid[qid])] = payload
                 st.session_state["ppi_results"] = _results
+                _saved, _saved_note = _persist_ppi_results()
+                if _saved:
+                    st.success(_saved_note)
+                else:
+                    st.warning(_saved_note)
 
     payload = (st.session_state.get("ppi_results") or {}).get(
         _ppi_result_key(project_id, qid, synthetic_by_qid[qid]))
