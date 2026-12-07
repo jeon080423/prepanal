@@ -38,9 +38,12 @@ from .political_block import (BLOCK_MIN_RESPONDENTS, CELL_LABELS,
                               parse_block_table, parse_margin_row, persona_cell,
                               reconcile_party_margin, roles_are_usable,
                               sample_from_block)
+from .question_profile import (RESERVE_PROFILE_POLICY_EVALUATION,
+                               classify_reserve_profile)
 from .question_types import UNMATCHED_MASS_THRESHOLD, get_question_type
 from .reserve_cap import (NO_CAP, apply_reserve_cap, cap_for_level,
-                          composite_cap_for_level, composite_labels)
+                          cap_with_target_floor, composite_cap_for_level,
+                          composite_labels)
 from .reserve_target import (RESERVE_TARGET_SAMPLES, build_reserve_target_prompt,
                              combine_reserve_targets, parse_reserve_targets,
                              target_questions)
@@ -455,12 +458,32 @@ def _apply_cap_for_respondent(ctx: GenerationContext, q: dict,
         return probs, None
     pure_cap = cap_for_level("낮음") if level == "낮음" else NO_CAP
     composite_cap = None
+    target = None
     if composite_labels(options):
         composite_cap = composite_cap_for_level(level)
+        # 15차 — 정책 평가 문항(2점·재질문 없음)의 복합 라벨은 **실제 응답
+        # 범주**다. 같은 실행에서 따로 추정한 문항별 유보 목표가 티어 상한보다
+        # 크면, 상한이 목표 아래로 눌러 달성 가능한 실현 유보의 천장을 잠근다.
+        # 그래서 이 유형만 상한을 목표 아래로 내리지 않는다(상한의 하한 = 목표).
+        # 판별이 안 되거나(일반 문항) 목표가 없으면 기존 티어 상한 그대로다.
+        try:
+            if (classify_reserve_profile(q)
+                    == RESERVE_PROFILE_POLICY_EVALUATION):
+                target = (getattr(ctx, "reserve_targets", None) or {}).get(
+                    str(q.get("id")))
+        except Exception:      # 판별 실패는 기존 동작(티어 고정) 유지
+            target = None
+        composite_cap = cap_with_target_floor(composite_cap, target)
     if pure_cap >= NO_CAP and composite_cap is None:
         return probs, None
     capped, info = apply_reserve_cap(probs, options, pure_cap,
                                      composite_cap=composite_cap)
+    if info is not None and target is not None:
+        # 계상 — 5단계 상한 요약에서 목표 하한이 얼마나 걸렸는지 보이게 한다.
+        try:
+            info["목표 하한"] = round(float(target), 6)
+        except (TypeError, ValueError):
+            pass
     log = getattr(ctx, "cap_log", None)
     if log is None:
         log = ctx.cap_log = []
