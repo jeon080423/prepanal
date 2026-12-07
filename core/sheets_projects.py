@@ -20,7 +20,7 @@ from datetime import datetime
 
 import pandas as pd
 
-from .projects import _json_safe, StaleWriteError
+from .projects import _json_safe, StaleWriteError, is_newer_saved_at, parse_saved_at
 
 # 셀 문자 제한 (여유 있게 40000)
 CHUNK_SIZE = 40000
@@ -105,6 +105,17 @@ def _col_letter(n: int) -> str:
         n, r = divmod(n - 1, 26)
         s = chr(ord("A") + r) + s
     return s
+
+
+def _parse_at(value) -> datetime | None:
+    """시트의 updated_at 문자열 → datetime (core.projects 공용 구현)."""
+    return parse_saved_at(value)
+
+
+def _is_newer(candidate, base) -> bool:
+    """candidate가 base보다 최신인가 — 시각으로 비교(못 읽으면 글자 비교)."""
+    return is_newer_saved_at(candidate, base)
+
 
 
 CHECKPOINT_HEADER = ["id", "updated_at"]
@@ -291,7 +302,8 @@ AHPMASTER와 동일한 서비스 계정을 사용합니다.
         # 더 최근이면 다른 세션이 먼저 저장한 것이다 — 데이터를 건드리지 않고
         # 중단한다.
         current_at = existing_row[3] if len(existing_row) > 3 else ""
-        if base_updated_at and current_at and current_at > base_updated_at:
+        if base_updated_at and current_at and _is_newer(current_at,
+                                                        base_updated_at):
             raise StaleWriteError(current_at, base_updated_at)
 
         # 1) 데이터 청크 — 이전 데이터 폭만큼 지우면서 한 번에 쓴다.
@@ -304,7 +316,13 @@ AHPMASTER와 동일한 서비스 계정을 사용합니다.
             ws.update(f"E{row_num}:{end_col}{row_num}", [values],
                       value_input_option="RAW")
         # 2) updated_at 마지막 — 데이터가 들어간 뒤에만 저장 시각을 올린다.
-        ws.update_cell(row_num, 4, now)
+        # RAW로 써서 시트가 날짜/시간 값으로 바꾸지 않게 한다(그러면 읽을 때
+        # "0:37"처럼 다시 그려져 이 세션의 저장 지점과 글자가 달라진다).
+        try:
+            ws.update(f"D{row_num}:D{row_num}", [[now]],
+                      value_input_option="RAW")
+        except TypeError:      # value_input_option을 모르는 구 클라이언트
+            ws.update_cell(row_num, 4, now)
         self.last_saved_at = now
 
     def load_project(self, project_id: str) -> dict:
@@ -356,7 +374,13 @@ AHPMASTER와 동일한 서비스 계정을 사용합니다.
         if row_num is None:
             return
         ws.update_cell(row_num, 2, clean_name)
-        ws.update_cell(row_num, 4, datetime.now().strftime("%Y-%m-%d %H:%M"))
+        try:
+            ws.update(f"D{row_num}:D{row_num}",
+                      [[datetime.now().strftime("%Y-%m-%d %H:%M")]],
+                      value_input_option="RAW")
+        except TypeError:
+            ws.update_cell(row_num, 4,
+                           datetime.now().strftime("%Y-%m-%d %H:%M"))
 
     def delete_project(self, project_id: str) -> None:
         ws = self._ensure()

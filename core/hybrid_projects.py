@@ -49,7 +49,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .projects import StaleWriteError
+from .projects import (StaleWriteError, is_newer_saved_at, parse_saved_at)
 
 # 저장 429 재시도: 최대 시도 횟수·시도 간 대기(초, 지수 백오프).
 # 테스트에서 SAVE_RETRY_DELAYS를 (0, 0)으로 패치해 대기 없이 검증한다.
@@ -307,7 +307,8 @@ class HybridProjectStore:
         for pid, meta in local_metas.items():
             if pid not in merged:
                 merged[pid] = meta
-            elif meta["updated_at"] > merged[pid]["updated_at"]:
+            elif is_newer_saved_at(meta["updated_at"],
+                                   merged[pid]["updated_at"]):
                 merged[pid] = meta
         if primary_ok:
             # 생 데이터가 절대 기준: diverged·소유권을 통째로 재계산한다.
@@ -320,8 +321,10 @@ class HybridProjectStore:
             self._diverged = {
                 pid for pid, meta in local_metas.items()
                 if pid in primary_metas
-                and (meta["updated_at"] > primary_metas[pid]["updated_at"]
-                     or (meta["updated_at"] == primary_metas[pid]["updated_at"]
+                and (is_newer_saved_at(meta["updated_at"],
+                                       primary_metas[pid]["updated_at"])
+                     or (parse_saved_at(meta["updated_at"])
+                         == parse_saved_at(primary_metas[pid]["updated_at"])
                          and pid in prev_diverged))
             }
             for pid in merged:
@@ -593,8 +596,8 @@ class HybridProjectStore:
             chosen = fallback_payload
         elif fallback_payload is None:
             chosen = primary_payload
-        elif (str(fallback_payload.get("updated_at", ""))
-                > str(primary_payload.get("updated_at", ""))):
+        elif is_newer_saved_at(fallback_payload.get("updated_at", ""),
+                               primary_payload.get("updated_at", "")):
             chosen = fallback_payload
         else:
             chosen = primary_payload

@@ -126,12 +126,18 @@ def test_save_writes_data_before_updated_at():
                               "gen_meta": {"응답자 수": 60}})
 
     kinds = ws.kinds()
-    assert kinds.index("update") < kinds.index("update_cell"), kinds
-    # updated_at은 마지막에 한 번만 바뀐다
-    assert [c for c in ws.calls if c[0] == "update_cell"] == [
-        ("update_cell", 2, 4, store.last_saved_at)]
+    # 데이터 청크 update가 먼저, updated_at(D열) update가 마지막 한 번.
+    d_writes = [c for c in ws.calls
+                if c[0] == "update" and str(c[1]).startswith("D")]
+    assert len(d_writes) == 1, ws.calls
+    d_index = ws.calls.index(d_writes[0])
+    assert all(i < d_index for i, c in enumerate(ws.calls)
+               if c[0] == "update" and not str(c[1]).startswith("D"))
+    # updated_at은 RAW로 쓴다(시트가 날짜 값으로 바꾸지 않도록).
+    assert d_writes[0] == ("update", "D2:D2", [[store.last_saved_at]], "RAW")
     # 데이터는 한 번의 update로 쓴다 (지우기+쓰기 분리 없음)
-    assert kinds.count("update") == 1
+    assert len([c for c in ws.calls
+                if c[0] == "update" and not str(c[1]).startswith("D")]) == 1
 
 
 def test_save_clears_previous_tail_when_new_state_is_shorter():
