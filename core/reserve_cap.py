@@ -61,6 +61,8 @@ C3 1차 구현의 결함과 수정 (2026-11-27 조사 홀드아웃 확인, 이�
 
 from __future__ import annotations
 
+import math
+
 # ---------------------------------------------------------------------------
 # 보기 분류 마커
 # ---------------------------------------------------------------------------
@@ -251,6 +253,50 @@ def composite_cap_for_level(level: str | None,
     """정치 관심도 수준 → 복합 라벨 확률 상한(비중). 모르는 수준이면 기본값."""
     table = caps if caps is not None else COMPOSITE_CAP_BY_LEVEL
     return float(table.get(str(level), default))
+
+
+def cap_with_target_floor(cap: float,
+                          target: float | None,
+                          high: float = NO_CAP) -> float:
+    """유보 확률 상한을 그 문항의 유보 목표 아래로는 내리지 않는다 (15차).
+
+    ## 왜 필요한가
+
+    티어 상한(COMPOSITE_CAP_BY_LEVEL)은 문항과 무관한 하나의 구조 가정이다.
+    그런데 같은 실행 안에서 앱은 이미 **문항별 유보 목표**를 따로 추정해 두고
+    있다(`core/reserve_target` — 무페르소나 별도 추출 2회의 큰 값). 목표가
+    티어 상한보다 크면 두 개의 자체 추정이 서로 모순된다 — 모집단 유보를
+    17%로 추정해 놓고 “한 사람은 14% 이상 유보할 수 없다”고 상한을 걸면,
+    달성 가능한 실현 유보의 천장이 14%로 잠긴다.
+
+    13차 길럽 685호 정책 평가 3문항(경제·부동산·복지)이 이 경우였다. 세 문항
+    모두 목표가 티어 상한 위에 있었고, 실현 유보는 상한이 정한 천장 근처에서
+    멈춰 실측보다 낮았다(14차 1,000명 검증의 부동산 정책 문항). 목표가 상한보다
+    작은 문항(Q3·Q5)은 상한이 그대로 걸려야 하므로, 목표를 상한으로 올리는
+    것이 아니라 **상한의 하한**으로 쓴다.
+
+    Args:
+        cap: 원래 적용할 티어 상한(비중).
+        target: 그 문항의 유보 목표(비중 0~1). 없거나 0 이하면 그대로 둔다.
+        high: 상한의 구조적 천장(기본 NO_CAP = 사실상 무제한).
+
+    Returns:
+        max(cap, target)을 high로 자른 값. 목표가 없으면 cap.
+
+    ## 범위
+
+    호출부(생성 배선)가 **문항 유형을 판정해 정책 평가 문항에만** 이 함수를
+    쓴다(`core/question_profile`). 재질문이 있는 직무 평가·정당 지지 등은
+    기존 티어 상한 그대로다 — 이 함수 자체는 숫자만 다룬다.
+    """
+    base = float(cap)
+    try:
+        floor = float(target)      # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return base
+    if math.isnan(floor) or floor <= 0.0:
+        return base
+    return min(float(high), max(base, floor))
 
 
 def substantive_gain_ratios(
@@ -449,6 +495,15 @@ def summarize_cap_log(infos: list[dict]) -> dict:
     nonopinion = [i for i in infos if i.get("nonopinion_excluded")]
     # 4차 ②: 복합 라벨 전용 상한 집계 (기존 키는 그대로 — 상한 적용 건수에는 포함).
     composite = [i for i in capped if i.get("capped_kind") == "composite"]
+    # 15차: 정책 평가 문항에서 상한을 그 문항의 유보 목표 아래로 내리지 않은
+    # 평가 건수와 가장 큰 목표값. 상한이 실제로 어느 수준까지 열렸는지 보인다.
+    floored = [i for i in infos if i.get("목표 하한")]
+    floor_max = 0.0
+    for info in floored:
+        try:
+            floor_max = max(floor_max, float(info.get("목표 하한") or 0.0))
+        except (TypeError, ValueError):
+            continue
     return {
         "상한 적용 건수": applied,
         "상한 적용 비율": round(applied / total, 4) if total else 0.0,
@@ -466,6 +521,8 @@ def summarize_cap_log(infos: list[dict]) -> dict:
             if total else 0.0),
         # 상한에서 빠진 실질 비의견(무당·중도) 보기가 있던 문항 수 — 범위 분리 계측.
         "실질 비의견 제외 건수": len(nonopinion),
+        "목표 하한 건수": len(floored),
+        "목표 하한 최대": round(floor_max, 6),
         # 비례 재배분 자기 검증: 보기별 증가율 편차(0에 가까워야 정상).
         "재분배 편차(최대)": round(
             max((float(i.get("redistribution_spread", 0.0)) for i in capped),

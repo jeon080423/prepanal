@@ -604,6 +604,10 @@ def format_cap_summary(summary: dict | None) -> str:
     if composite > 0:
         comp_moved = _num("복합 이동 질량", float)
         text += f" · 복합 상한 {composite}건·이동 {comp_moved:.3f}"
+    # 15차: 정책 평가 문항에서 상한을 목표 아래로 누르지 않은 건수·최대 목표값.
+    floored = int(_num("목표 하한 건수", int))
+    if floored > 0:
+        text += f" · 목표 하한 {floored}건(최대 {_num('목표 하한 최대', float) * 100:.1f}%)"
     return text
 
 
