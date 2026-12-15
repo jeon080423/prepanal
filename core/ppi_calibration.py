@@ -21,6 +21,13 @@ PPI++ 2023). 이 모듈은 그 계산 코어로, UI·보고서 배선과 분리�
 3. `pilot_allocation` — 취약도에 따라 인간 파일럿 표본을 문항별로 배분.
 4. `assess_application_scope` — IPF 전체 마진 보정과 세부 집단 교차 분석의
    **적용선 분리** 판정(교차표에는 마진 보정을 그대로 물려주지 않는다).
+   차단·주의 사유와 실제 최소 셀 크기(`min_cell_size`)를 함께 돌려준다.
+5. `merge_cells` — 교차표 대안 ① 셀 병합. 인접한 소셀을 최소 기준
+   (`DEFAULT_MIN_CELL_N`)까지 합쳐 묶음 표본을 확보한다.
+6. `shrink_cell_estimate` / `shrink_cell_table` — 교차표 대안 ② 축소 추정
+   (경험적 베이즈). 셀 비율을 `n/(n+k)` 가중치로 전체 평균 쪽에 당기고
+   원시 값·축소 값·불확실성 범위를 함께 돌려준다. **이것은 셀 자체 표본을
+   평활한 것이지, 전체 마진 PPI 보정을 셀로 이월한 것이 아니다.**
 
 ## 통계적 정직성 — 읽고 쓰는 사람이 반드시 알아야 할 두 가지
 
@@ -55,6 +62,10 @@ PPI의 신뢰구간은 `Var(f)/N + Var(y−f)/n`이다. 분산이 줄어드는 �
   (예: 파일럿 권장 규모 50~200명, 셀 최소 30명). 측정이 쌓이면 조정한다.
   `tests/forbidden_tokens.txt` 가드가 지켜야 할 실제 조사 수치는 이 파일에
   넣지 않는다.
+- 민감 문항 신호(`SENSITIVITY_KEYWORDS`·`EXPERIENCE_MARKERS`)도 특정 조사나
+  기관의 고유명사가 아니라, 설문 문항에 흔히 쓰는 **일반 낱말**만 둔다
+  (청탁·금품·향응 같은 사회적 바람직성 편향 유발어). 그래야 도메인을 넓혀도
+  같은 신호가 쓰인다.
 - 실패는 조용히 넘기지 않는다. 계산할 수 없는 입력은 `ValueError`로
   알리고, 계산은 되지만 해석에 주의가 필요한 경우는 `warnings`에 남긴다.
 
@@ -129,6 +140,22 @@ _NEGATIVE_MARKERS = ("잘못하고", "잘못한다", "잘못함", "반대", "부
 _EXTREME_MARKERS = ("매우", "전혀", "아주", "극히", "완전히")
 # 척도 단계에서만 붙는 앞·뒤 글자 (상호 배타성 판정에서 무시)
 _SCALE_AFFIXES = ("불", "비", "미", "다소", "약간", "그저", "별로")
+
+# 민감 문항 신호 — 사회적 바람직성 편향(SDB)을 부르는 **일반 낱말**.
+# 특정 조사·기관의 고유명사가 아니라, 청렴·감사·민원 같은 설문에 흔히 쓰는
+# 어휘만 둔다. 문항 텍스트에서 이 낱말이 걸리면 '민감 문항' 신호가 켜진다.
+SENSITIVITY_KEYWORDS = (
+    "청탁", "금품", "향응", "부패", "부당", "갑질", "특혜", "소극",
+    "비리", "뇌물", "징계", "신고",
+)
+# 경험형 문항을 알아보는 표현 — "경험이 있다", "받은 적이 있다" 같은 서술.
+EXPERIENCE_MARKERS = (
+    "경험", "적이 있", "적은 있", "요구받", "받은 적",
+)
+
+# 축소 추정(경험적 베이즈) 시작값 — k가 클수록 작은 셀이 전체 평균 쪽으로
+# 더 당겨진다. 셀 표본이 k명일 때 원시 값과 전체 평균의 중간이 된다.
+DEFAULT_SHRINK_K = 30.0
 
 # 보기 라벨 매칭에서 무시하는 접미사·공백 변형
 _LABEL_SPACES = (" ", "\u00a0", "\t")
@@ -803,6 +830,7 @@ VULNERABILITY_WEIGHTS = {
     "평가 프레임": 0.12,
     "척도 단계": 0.12,
     "보기 수": 0.05,
+    "민감 문항": 0.15,
     "실측 오차": 0.10,
 }
 
@@ -1030,6 +1058,55 @@ def _signal_option_count(options: Sequence[str]) -> dict | None:
     return _signal("보기 수", 0.15, f"보기 {k}개")
 
 
+def _signal_sensitivity(text: str, options: Sequence[str]) -> dict | None:
+    """민감 문항 — 사회적 바람직성 편향(SDB)이 큰 문항인지.
+
+    보기 구조만 보면 '있다/없다' 이분형 경험 문항이 가장 단순해 보여서
+    취약도를 낮게 준다(범주 편차 없음 · 척도 단계 없음). 실제로는 정반대다 —
+    부패·청탁 같은 민감 행위를 묻는 경험형 이분형 문항은 응답자가 바람직한
+    쪽('없다')으로 몰리는 과소 보고가 가장 큰 형태다.
+
+    두 가지 구조 신호를 본다.
+        - 민감 낱말: 문항 텍스트의 `SENSITIVITY_KEYWORDS` 히트 수.
+        - 경험형 표현: `EXPERIENCE_MARKERS` 히트 + 이분형 보기 구조.
+    둘 다 없으면 `None`을 돌려 가중치에서 뺀다(일반 문항의 점수를 바꾸지 않는다).
+
+    Args:
+        text: 문항 텍스트.
+        options: 보기 목록(이분형 여부 판정에 쓴다).
+
+    Returns:
+        `_signal` dict 또는 None. 증거 문구에 걸린 낱말을 적는다.
+    """
+    body = str(text or "")
+    hits = [kw for kw in SENSITIVITY_KEYWORDS if kw in body]
+    experience = [marker for marker in EXPERIENCE_MARKERS if marker in body]
+    if not hits and not experience:
+        return None
+    binary = len(options) <= 2
+    score = 0.0
+    if hits:
+        # 1개 0.30 · 2개 0.40 · 3개 0.50 · 4개 이상 0.60
+        score = 0.30 + 0.10 * min(len(hits) - 1, 3)
+    if experience:
+        # 경험을 직접 물으면 SDB가 한 단계 더 커진다.
+        score = (max(score, 0.45) + 0.10) if hits else max(score, 0.35)
+        if binary:
+            # '있다/없다' 경험형은 과소 보고가 가장 큰 형태.
+            score += 0.20
+    elif binary and hits:
+        score += 0.08
+    score = _clip(score, 0.0, 0.95)
+    evidence = []
+    if hits:
+        evidence.append(f"민감 낱말 {len(hits)}개({', '.join(hits[:4])})")
+    if experience:
+        evidence.append(f"경험형 표현('{experience[0]}')")
+    if binary:
+        evidence.append("이분형 구조")
+    return _signal("민감 문항", score, " · ".join(evidence))
+
+
 def score_question_vulnerability(question: Mapping[str, Any], synthetic: Any = None,
                                  *, human: Any = None,
                                  drop_labels: Sequence[str] = ()) -> dict:
@@ -1090,6 +1167,7 @@ def score_question_vulnerability(question: Mapping[str, Any], synthetic: Any = N
         _signal_evaluation(options),
         _signal_scale(options, qtype),
         _signal_option_count(options),
+        _signal_sensitivity(text, options),
     ):
         if sig is not None:
             signals.append(sig)
@@ -1319,7 +1397,10 @@ def assess_application_scope(estimate: Mapping[str, Any] | None = None, *,
     Returns:
         dict: `margin`·`crosstab` 각각 `level`("ok"/"caution"/"blocked"/
         "unknown")과 `reasons`, 그리고 `flags`(기계 판독용)와
-        `recommendation`(보고서 문구).
+        `recommendation`(보고서 문구). `crosstab`에는 관측된 가장 작은 셀
+        (`min_cell_size`)과 두 기준(`min_cell_threshold`·`warn_cell_threshold`)이
+        함께 실려 차단 사유를 숫자로 적을 수 있다. 적용 가능한 대안은
+        `alternatives`(`merge`·`shrinkage`)에 이름으로 남긴다.
     """
     warnings: list[str] = []
     margin_reasons: list[str] = []
@@ -1362,35 +1443,53 @@ def assess_application_scope(estimate: Mapping[str, Any] | None = None, *,
 
     cells = _flatten_cell_sizes(cell_sizes)
     crosstab_reasons: list[str] = []
-    crosstab_info: dict[str, Any] = {"cells": 0, "min_cell_n": None,
-                                     "below_min": 0, "below_warn": 0}
+    crosstab_info: dict[str, Any] = {
+        "cells": 0, "min_cell_size": None, "min_cell_n": None,
+        "min_cell_threshold": min_cell_n, "warn_cell_threshold": warn_cell_n,
+        "below_min": 0, "below_warn": 0,
+    }
     if cells is None:
         crosstab_level = "unknown"
         crosstab_reasons.append("교차표 셀 크기가 없어 판정하지 않았습니다.")
     else:
+        smallest = min(cells)
         crosstab_info = {
             "cells": len(cells),
-            "min_cell_n": min(cells),
+            # 관측된 가장 작은 셀 — 차단 사유를 보고서에 숫자로 적기 위한 값.
+            "min_cell_size": smallest,
+            # 호환 키(기존 이름). 새 코드는 min_cell_size를 쓴다.
+            "min_cell_n": smallest,
+            "min_cell_threshold": min_cell_n,
+            "warn_cell_threshold": warn_cell_n,
             "below_min": sum(1 for c in cells if c < min_cell_n),
             "below_warn": sum(1 for c in cells if c < warn_cell_n),
         }
         if crosstab_info["below_warn"] > 0:
             crosstab_level = "blocked"
             crosstab_reasons.append(
-                f"셀 {crosstab_info['below_warn']}개가 {warn_cell_n}명 미만 — 셀 값을 보고하지 마세요.")
+                f"셀 {crosstab_info['below_warn']}개가 {warn_cell_n}명 미만"
+                f"(최소 셀 {smallest}명 · 최소 기준 {min_cell_n}명)"
+                " — 셀 값을 보고하지 마세요.")
         elif crosstab_info["below_min"] > 0:
             crosstab_level = "caution"
             crosstab_reasons.append(
-                f"셀 {crosstab_info['below_min']}개가 {min_cell_n}명 미만 — 구간을 함께 표시하세요.")
+                f"셀 {crosstab_info['below_min']}개가 최소 기준 {min_cell_n}명 미만"
+                f"(최소 셀 {smallest}명) — 구간을 함께 표시하세요.")
         else:
             crosstab_level = "ok"
             crosstab_reasons.append(
-                f"모든 셀이 {min_cell_n}명 이상입니다. 그래도 마진 보정은 셀에 물려주지 않습니다.")
+                f"모든 셀이 {min_cell_n}명 이상입니다(최소 셀 {smallest}명). "
+                "그래도 마진 보정은 셀에 물려주지 않습니다.")
         if n_eff is not None and n_eff < min_effective_n:
             if crosstab_level == "ok":
                 crosstab_level = "caution"
             crosstab_reasons.append(
                 f"보정 추정의 유효 표본이 {n_eff:.0f}명 — 셀 비교에는 부족합니다.")
+        if crosstab_level in ("blocked", "caution"):
+            crosstab_reasons.append(
+                "대안: ① 인접·유사 셀을 병합해(merge_cells) 묶음당 최소 기준을 "
+                "확보하거나 ② 셀 자체 표본으로 축소 추정(shrink_cell_estimate)하세요. "
+                "전체 마진 보정은 셀로 이월하지 않습니다.")
         if mode == "bias_only":
             crosstab_reasons.append(
                 "집단별 편향 차이는 확인되지 않았습니다 — 셀 간 격차 해석은 원자료 기준으로만.")
@@ -1421,6 +1520,14 @@ def assess_application_scope(estimate: Mapping[str, Any] | None = None, *,
         "margin": {"level": margin_level, "reasons": margin_reasons},
         "crosstab": {"level": crosstab_level, "reasons": crosstab_reasons,
                      **crosstab_info},
+        "alternatives": {
+            "min_cell_n": min_cell_n,
+            "warn_cell_n": warn_cell_n,
+            "merge": "merge_cells(cells, min_cell_n=...) — 인접·유사 셀 병합",
+            "shrinkage": ("shrink_cell_estimate(...) / shrink_cell_table(...) "
+                          "— 셀 자체 표본 기반 축소 추정"),
+            "inherits_margin_correction": False,
+        },
         "flags": {
             "apply_ipf_margin": apply_margin,
             "apply_ipf_crosstab": False,
@@ -1430,6 +1537,338 @@ def assess_application_scope(estimate: Mapping[str, Any] | None = None, *,
         "recommendation": recommendation,
         "warnings": warnings,
     }
+
+
+# ---------------------------------------------------------------------------
+# 4-1. 소셀 교차표 대안 — ① 셀 병합 · ② 축소 추정(경험적 베이즈)
+#
+# 적용선 판정이 "교차표는 보정하지 않는다"고 말한 뒤에 남는 일은, 그래도
+# 교차표를 읽어야 할 때 쓸 수 있는 **정직한** 두 가지 길뿐이다.
+#   - 셀을 합쳐 표본을 키우는 것(정보를 줄이고 안정을 얻는다).
+#   - 셀 표본을 전체 평균 쪽으로 당기는 것(편향을 조금 받고 분산을 줄인다).
+# 둘 다 **전체 마진 PPI 보정을 셀로 이월하는 것이 아니다** — 셀 자체 표본만
+# 쓴다. 그 사실을 결과 dict의 `inherits_margin_correction: False`로 남긴다.
+# ---------------------------------------------------------------------------
+def merge_cells(cells: Any, *, min_cell_n: int = DEFAULT_MIN_CELL_N,
+                order: Sequence[str] | None = None,
+                groups: Mapping[str, str] | None = None) -> dict:
+    """소셀을 최소 셀 크기까지 병합한다(교차표 대안 ①).
+
+    두 가지 방식:
+        - `groups`를 주면 선언한 묶음(예: 부서 6개 → 2~3그룹)을 그대로 쓴다.
+          보고서에 실을 묶음이 이미 정해져 있을 때 쓴다.
+        - 주지 않으면 `order`(보기 순서)에서 **인접한** 셀끼리, 가장 작은
+          셀부터 이웃과 합쳐 모든 묶음이 `min_cell_n` 이상이 되게 한다.
+
+    Args:
+        cells: `{셀 라벨: 인원}`. 값은 0 이상의 숫자.
+        min_cell_n: 묶음이 넘어야 하는 최소 인원(시작값 30명).
+        order: 셀 순서(인접 판정 기준). 없으면 입력 순서.
+        groups: `{셀 라벨: 묶음 이름}`. 주면 자동 병합 대신 이 묶음을 쓴다.
+
+    Returns:
+        dict: `groups`(묶음 목록: `label`·`cells`·`n`·`merged`·`meets_min`)·
+        `ok`·`min_cell_n`·`min_cell_size`(병합 후 가장 작은 묶음)·`total_n`·
+        `merged_count`·`method`("declared"/"adjacent")·`notes`.
+        `inherits_margin_correction`은 항상 False다.
+
+    Raises:
+        ValueError: 셀이 비었거나, 크기가 숫자가 아니거나, 선언 묶음이
+            셀을 빠뜨렸을 때.
+    """
+    if not cells:
+        raise ValueError("병합할 셀이 비었습니다.")
+    sizes: dict[str, int] = {}
+    for label, n in dict(cells).items():
+        try:
+            value = int(n)
+        except (TypeError, ValueError):
+            raise ValueError(f"셀 크기가 숫자가 아닙니다: {label}={n!r}")
+        if value < 0:
+            raise ValueError(f"셀 크기는 0 이상이어야 합니다: {label}={value}")
+        sizes[str(label)] = value
+    if min_cell_n <= 0:
+        raise ValueError(f"min_cell_n은 1 이상이어야 합니다: {min_cell_n}")
+
+    seq = [str(x) for x in (order or []) if str(x) in sizes]
+    seq += [label for label in sizes if label not in seq]
+    notes: list[str] = []
+
+    if groups is not None:
+        declared: list[dict] = []
+        index: dict[str, int] = {}
+        for label in seq:
+            if label not in groups:
+                raise ValueError(f"묶음 지정에 빠진 셀: {label}")
+            name = str(groups[label])
+            if name not in index:
+                index[name] = len(declared)
+                declared.append({"label": name, "cells": [], "n": 0})
+            slot = declared[index[name]]
+            slot["cells"].append(label)
+            slot["n"] += sizes[label]
+        out_groups = [{"label": g["label"], "cells": g["cells"], "n": g["n"],
+                       "merged": len(g["cells"]) > 1,
+                       "meets_min": g["n"] >= min_cell_n} for g in declared]
+        method = "declared"
+    else:
+        # 인접 병합: 가장 작은 묶음부터 이웃과 합친다(이웃이 둘이면 작은 쪽).
+        items = [{"labels": [label], "n": sizes[label]} for label in seq]
+        guard = 0
+        while len(items) > 1 and guard < 1000:
+            guard += 1
+            i = min(range(len(items)), key=lambda k: (items[k]["n"], -k))
+            if items[i]["n"] >= min_cell_n:
+                break
+            if i == 0:
+                j = 1
+            elif i == len(items) - 1:
+                j = i - 1
+            else:
+                j = i + 1 if items[i + 1]["n"] <= items[i - 1]["n"] else i - 1
+            a, b = sorted((i, j))
+            items[a] = {"labels": items[a]["labels"] + items[b]["labels"],
+                        "n": items[a]["n"] + items[b]["n"]}
+            del items[b]
+        out_groups = [{"label": " + ".join(g["labels"]), "cells": g["labels"],
+                       "n": g["n"], "merged": len(g["labels"]) > 1,
+                       "meets_min": g["n"] >= min_cell_n} for g in items]
+        method = "adjacent"
+
+    smallest = min(g["n"] for g in out_groups)
+    ok = all(g["meets_min"] for g in out_groups)
+    short = [g for g in out_groups if not g["meets_min"]]
+    if short:
+        notes.append(
+            f"묶음 {len(short)}개가 아직 최소 {min_cell_n}명에 못 미칩니다"
+            f"(가장 작은 묶음 {smallest}명) — 전체 표본이 작아 병합만으로는 "
+            "해결되지 않습니다.")
+    merged_count = sum(1 for g in out_groups if g["merged"])
+    notes.append(
+        f"셀 {len(sizes)}개 → 묶음 {len(out_groups)}개(병합된 묶음 {merged_count}개). "
+        "병합은 셀 표본을 키우는 대안이며, 전체 마진 보정을 셀로 이월한 것이 아닙니다.")
+    return {
+        "groups": out_groups,
+        "ok": ok,
+        "method": method,
+        "min_cell_n": min_cell_n,
+        "min_cell_size": smallest,
+        "total_n": sum(sizes.values()),
+        "merged_count": merged_count,
+        "notes": notes,
+        "inherits_margin_correction": False,
+    }
+
+
+def shrink_cell_estimate(value: float, n_cell: float, *, global_value: float,
+                         k: float = DEFAULT_SHRINK_K,
+                         ci_level: float = DEFAULT_CI_LEVEL,
+                         n_global: float | None = None,
+                         scale: float = 1.0) -> dict:
+    """셀 비율을 전체 평균 방향으로 축소 추정한다(교차표 대안 ②).
+
+    경험적 베이즈(잔스타인 축소)의 단순형:
+
+        w   = n_cell / (n_cell + k)
+        θ̂   = w·p_cell + (1−w)·p_전체
+
+    k는 "전체 평균을 얼마나 믿을지"의 강도다. 셀 표본이 0이면 전체 평균이
+    되고, 셀이 커지면 원시 셀 값에 가까워진다. 작은 셀의 들쭉날쭉한 값을
+    원시값 그대로 보이는 대신, 얼마나 당겼는지(`weight`)와 불확실성 범위를
+    함께 보이게 하는 것이 목적이다.
+
+    **이것은 셀 자체 표본을 평활한 것이지, 전체 마진 PPI 보정을 셀로 이월한
+    것이 아니다.** 반환값의 `inherits_margin_correction`은 항상 False다.
+
+    Args:
+        value: 셀의 원시 값(기본 단위는 비율 0~1. `scale`로 단위를 바꾼다).
+        n_cell: 셀 표본 수.
+        global_value: 축소 목표(전체 또는 상위 그룹 평균). 같은 단위.
+        k: 축소 강도. 클수록 전체 평균 쪽으로 더 당긴다(시작값 30명).
+        ci_level: 신뢰수준.
+        n_global: 전체 표본 수. 주면 전체 평균의 표집오차도 구간에 넣는다.
+        scale: 값의 단위 배수(1=비율, 100=퍼센트).
+
+    Returns:
+        dict: `value`(원시)·`shrunk`(축소)·`weight`·`k`·`n_cell`·`global_value`·
+        `se`(축소 추정의 표준오차)·`ci_low`·`ci_high`·`ci_half`·
+        `ci_low_raw`·`ci_high_raw`·`shift`(축소−원시)·`note`.
+
+    Raises:
+        ValueError: 표본 수·강도가 잘못됐거나 값이 숫자가 아닐 때.
+    """
+    try:
+        p_cell = float(value) / float(scale)
+        p_global = float(global_value) / float(scale)
+        n = float(n_cell)
+    except (TypeError, ValueError):
+        raise ValueError("셀 값·전체 값·표본 수는 숫자여야 합니다.")
+    if n < 0:
+        raise ValueError(f"셀 표본 수는 0 이상이어야 합니다: {n_cell}")
+    if k <= 0:
+        raise ValueError(f"축소 강도 k는 0보다 커야 합니다: {k}")
+    if not 0.0 < ci_level < 1.0:
+        raise ValueError(f"ci_level은 0과 1 사이여야 합니다: {ci_level}")
+    p_cell = _clip(p_cell)
+    p_global = _clip(p_global)
+    weight = (n / (n + k)) if n > 0 else 0.0
+    shrunk = weight * p_cell + (1.0 - weight) * p_global
+
+    se_raw = math.sqrt(p_cell * (1.0 - p_cell) / n) if n > 0 else float("nan")
+    se_global = 0.0
+    if n_global:
+        g = p_global
+        se_global = math.sqrt(g * (1.0 - g) / float(n_global))
+    var = (weight ** 2) * (0.0 if n <= 0 else se_raw ** 2)
+    var += ((1.0 - weight) ** 2) * (se_global ** 2)
+    se = math.sqrt(max(var, 0.0))
+    z = _normal_quantile(1.0 - (1.0 - ci_level) / 2.0)
+    return {
+        "value": p_cell * scale,
+        "shrunk": shrunk * scale,
+        "weight": weight,
+        "k": k,
+        "n_cell": n,
+        "global_value": p_global * scale,
+        "se": se * scale,
+        "ci_low": _clip(shrunk - z * se) * scale,
+        "ci_high": _clip(shrunk + z * se) * scale,
+        "ci_half": z * se * scale,
+        "ci_low_raw": (_clip(p_cell - z * se_raw) * scale
+                       if n > 0 else None),
+        "ci_high_raw": (_clip(p_cell + z * se_raw) * scale
+                        if n > 0 else None),
+        "shift": (shrunk - p_cell) * scale,
+        "note": ("셀 자체 표본을 전체 평균 쪽으로 평활한 값입니다 — 전체 마진 "
+                 "보정을 셀로 이월한 것이 아닙니다."),
+        "inherits_margin_correction": False,
+    }
+
+
+def shrink_cell_table(cell_values: Mapping[str, float],
+                      cell_sizes: Mapping[str, float], *,
+                      k: float = DEFAULT_SHRINK_K,
+                      ci_level: float = DEFAULT_CI_LEVEL,
+                      global_value: float | None = None,
+                      min_cell_n: int = DEFAULT_MIN_CELL_N,
+                      n_global: float | None = None,
+                      scale: float = 1.0) -> dict:
+    """여러 셀에 축소 추정을 한 번에 적용한다(보고용 표).
+
+    Args:
+        cell_values: `{셀 라벨: 값}`. 단위는 `scale`(1=비율, 100=퍼센트).
+        cell_sizes: `{셀 라벨: 인원}`. `cell_values`의 모든 셀에 있어야 한다.
+        k: 축소 강도.
+        ci_level: 신뢰수준.
+        global_value: 축소 목표. 없으면 셀 값의 표본 가중 평균을 쓴다.
+        min_cell_n: 이보다 작은 셀에 `below_min=True`를 달아 표시한다.
+        n_global: 전체 표본 수(전체 평균의 표집오차를 구간에 넣는다).
+        scale: 값의 단위 배수.
+
+    Returns:
+        dict: `global_value`·`k`·`n_global`·`rows`(셀별 축소 결과)·`notes`·
+        `min_cell_n`·`below_min`(기준 미만 셀 수)·`inherits_margin_correction`.
+
+    Raises:
+        ValueError: 두 매핑의 셀이 맞지 않거나 비었을 때.
+    """
+    values = {str(label): float(v) for label, v in dict(cell_values).items()}
+    sizes = {str(label): float(n) for label, n in dict(cell_sizes).items()}
+    if not values:
+        raise ValueError("축소 추정할 셀 값이 비었습니다.")
+    missing = [label for label in values if label not in sizes]
+    if missing:
+        raise ValueError(f"셀 크기가 없는 셀: {', '.join(missing)}")
+    total_n = n_global if n_global else sum(sizes[label] for label in values)
+    if global_value is None:
+        weight_sum = sum(sizes[label] for label in values)
+        if weight_sum <= 0:
+            raise ValueError("셀 크기 합이 0이라 전체 평균을 낼 수 없습니다.")
+        pooled = sum(values[label] * sizes[label] for label in values) / weight_sum
+    else:
+        pooled = float(global_value)
+    rows = []
+    for label, raw in values.items():
+        est = shrink_cell_estimate(raw, sizes[label], global_value=pooled,
+                                   k=k, ci_level=ci_level,
+                                   n_global=total_n, scale=scale)
+        rows.append({"cell": label, "n": int(sizes[label]),
+                     "below_min": sizes[label] < min_cell_n, **est})
+    below = sum(1 for row in rows if row["below_min"])
+    shown = pooled * (100.0 if scale == 1.0 else 1.0)
+    unit = "%" if scale == 1.0 else "점"
+    notes = [
+        f"축소 목표(전체 평균) {shown:.1f}{unit} · 강도 k={k:g}명 — "
+        "셀 표본이 k명일 때 원시값과 전체 평균의 중간.",
+        "작은 셀 값을 원시값 그대로 보이지 않고, 얼마나 당겼는지(weight)와 "
+        "불확실성 범위를 함께 보이는 것이 목적입니다.",
+    ]
+    if below:
+        notes.append(
+            f"셀 {below}개가 최소 {min_cell_n}명 미만입니다 — 축소 추정을 쓰더라도 "
+            "값을 단정하지 말고 구간을 함께 표시하세요.")
+    return {
+        "global_value": pooled,
+        "k": k,
+        "n_global": total_n,
+        "rows": rows,
+        "below_min": below,
+        "min_cell_n": min_cell_n,
+        "notes": notes,
+        "inherits_margin_correction": False,
+    }
+
+
+def format_cell_alternatives(merge: Mapping[str, Any] | None = None,
+                             shrink: Mapping[str, Any] | None = None,
+                             *, label: str = "", scale: float = 1.0) -> str:
+    """병합·축소 추정 결과 → 보고서用 한글 문단.
+
+    Args:
+        merge: `merge_cells` 결과(없으면 병합 문단을 생략).
+        shrink: `shrink_cell_table` 결과(없으면 축소 문단을 생략).
+        label: 앞에 붙일 이름(예: "내부 · 소속 부서").
+        scale: 값의 단위 배수(1=비율, 100=퍼센트).
+
+    Returns:
+        여러 줄 문자열. 둘 다 없으면 빈 문자열.
+    """
+    if not merge and not shrink:
+        return ""
+    unit = "%" if scale == 1.0 else "점"
+    lines: list[str] = []
+    head = f"[{label}] " if label else ""
+    if merge:
+        verdict = "적용 가능" if merge.get("ok") else "부분 적용"
+        lines.append(
+            f"{head}셀 병합({merge.get('method')}): 셀 {merge.get('total_n')}명 → "
+            f"묶음 {len(merge.get('groups') or [])}개 · 가장 작은 묶음 "
+            f"{merge.get('min_cell_size')}명(기준 {merge.get('min_cell_n')}명) — {verdict}")
+        for group in (merge.get("groups") or []):
+            if group.get("merged"):
+                lines.append(
+                    f"  · {' + '.join(group['cells'])} → {group['n']}명")
+    if shrink:
+        rows = shrink.get("rows") or []
+        if rows:
+            step = 100.0 if scale == 1.0 else 1.0
+            smallest = min(rows, key=lambda r: r["n"])
+            lines.append(
+                f"{head}축소 추정(k={shrink.get('k'):g}명): 가장 작은 셀 "
+                f"'{smallest['cell']}' {smallest['n']}명 · 가중치 "
+                f"{smallest['weight']:.2f} · "
+                f"원시 {smallest['value'] * step:.1f}{unit} → "
+                f"축소 {smallest['shrunk'] * step:.1f}{unit} "
+                f"(구간 {smallest['ci_low'] * step:.1f}~"
+                f"{smallest['ci_high'] * step:.1f}{unit})")
+        for note in shrink.get("notes") or []:
+            # 목표·강도 안내는 한 번만 쓰면 되므로 여기서는 빼고,
+            # 조치가 필요한 주의(최소 기준 미달 등)만 남긴다.
+            if "목적입니다" in note:
+                continue
+            lines.append(f"  · {note}")
+    lines.append("  · 두 대안 모두 전체 마진 보정을 셀로 이월하지 않습니다.")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1507,6 +1946,18 @@ def format_scope_advice(scope: Mapping[str, Any]) -> str:
              + " / ".join(margin.get("reasons") or [])]
     lines.append(f"교차 분석({LEVEL_NAMES_KO.get(crosstab.get('level'), crosstab.get('level'))}): "
                  + " / ".join(crosstab.get("reasons") or []))
+    if crosstab.get("min_cell_size") is not None:
+        lines.append(
+            f"· 최소 셀 {crosstab['min_cell_size']}명 (최소 기준 "
+            f"{crosstab.get('min_cell_threshold')}명 · 감춤 기준 "
+            f"{crosstab.get('warn_cell_threshold')}명) — 셀 {crosstab.get('cells')}개 중 "
+            f"기준 미만 {crosstab.get('below_min')}개")
+    alternatives = scope.get("alternatives") or {}
+    if alternatives and crosstab.get("level") in ("blocked", "caution"):
+        lines.append(
+            "· 대안: ① 인접·유사 셀 병합(merge_cells)으로 묶음당 최소 기준 확보 "
+            "② 셀 자체 표본 기반 축소 추정(shrink_cell_estimate). "
+            "두 대안 모두 전체 마진 보정을 셀로 이월하지 않습니다.")
     if scope.get("recommendation"):
         lines.append(str(scope["recommendation"]))
     return "\n".join(lines)
@@ -1521,10 +1972,17 @@ __all__ = [
     "score_question_vulnerability",
     "pilot_allocation",
     "assess_application_scope",
+    "merge_cells",
+    "shrink_cell_estimate",
+    "shrink_cell_table",
+    "format_cell_alternatives",
     "estimate_table",
     "format_estimate_summary",
     "format_vulnerability_summary",
     "format_scope_advice",
     "VULNERABILITY_WEIGHTS",
     "LEVEL_THRESHOLDS",
+    "SENSITIVITY_KEYWORDS",
+    "EXPERIENCE_MARKERS",
+    "DEFAULT_SHRINK_K",
 ]

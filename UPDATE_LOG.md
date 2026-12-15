@@ -2,6 +2,16 @@
 
 이 파일은 PrePanel(가상응답자 스튜디오)의 모든 업데이트를 날짜순으로 남기는 기록이다. 코드 변경·문서 작성·결정 사항을 빠짐없이 적는다. 최신 항목이 위에 온다.
 
+## 2026-12-16
+
+- **청렴게이지 가상 프리테스트에서 나온 3건 — 민감 문항 가중치 · 소셀 교차표 대안 · 5점 전체 분포 PPI (2026-12-16, 이슈 #162, 브랜치 `pickle/162`)**
+  - 배경(가상 지자체 '행복구' 시험 데이터 200건 적용에서 확인): ① `score_question_vulnerability`가 보기 구조만 봐서 부패경험 이분형 문항(Q12·Q13·Q22·Q23)을 **20.9점(낮음)** 으로 과소평가했다. ② 표본 100명에서 부서(12~20명)·연령대(14~34명) 교차표는 차단이 맞지만, 차단 사유·최소 셀 크기와 쓸 수 있는 대안이 화면·보고서에 없었다. ③ 요약 JSON에는 평균·긍정률만 있어 5점 전체 분포 기반 보정을 할 수 없었다(원본 CSV 수령).
+  - 조치 ①: `_signal_sensitivity` — 민감 낱말(청탁·금품·향응·부패·부당·갑질·특혜·소극·비리·뇌물·징계·신고)과 경험형 표현(경험·적이 있·요구받·받은 적)+이분형 구조를 보는 신호 추가(`VULNERABILITY_WEIGHTS["민감 문항"]=0.15`). 민감 경험 이분형은 20.9 → **85.1점(매우 높음)**, 민감 낱말이 붙은 5점 문항은 77.2 → 83.9~86.6. **민감 신호가 없는 일반 문항의 점수는 한 점도 바뀌지 않는다**(회귀 테스트로 고정: Q3 81.7706 · Q6 32.3187 · Q4 77.2398 · 복합 유보 94.4064).
+  - 조치 ②: `assess_application_scope`가 `crosstab.min_cell_size`·`min_cell_threshold`·`warn_cell_threshold`를 돌려주고 사유 문구에 실제 최소 셀을 적는다. 대안 두 함수 추가 — `merge_cells`(선언 묶음/인접 자동 병합, 최소 30명) · `shrink_cell_estimate`/`shrink_cell_table`(w=n/(n+k) 축소 추정, 원시·축소·구간 함께 반환). 둘 다 `inherits_margin_correction=False`(마진 보정 이월 금지). `format_cell_alternatives`로 보고서 문단 생성.
+  - 조치 ③: **응답자 단위 E2E**(`work/prepanel-integrity-2026-12-16/run_e2e_200.py`) — CSV 200건 파싱 → 문항별 5점 분포 집계 → 진단·배분 → 5점 분포 PPI → 소셀 교차표 대안. 2분할(긍정률)만 보정하면 5점 옵션 잔차 TVD 최대 12.0%p·옵션 최대 9.6%p가 남고, 평균만 맞추면 TVD 15.2~22.6%p가 남는다. 5점 PPI는 '보통이다' 보정항 10.3~15.2%p와 옵션별 CI(±8.7~9.8%p)를 준다.
+  - 테스트: 신규 `tests/test_ppi_integrity_improvements.py` 37건. 전체 **1458 passed, 1 failed**(main과 동일한 `test_nemotron` — 추적되지 않는 `data/extract_metrics.json` 부재).
+  - 산출물: `work/prepanel-integrity-2026-12-16/prepanel_integrity_e2e_report.md` · `prepanel_integrity_e2e_results.json` (가상 데이터, 본체 벤치마크·레지스트리와 격리).
+
 ## 2026-12-07
 
 - **복원된 PPI 결과 기본 선택 · 목표 하한 계상 정직화 · 랜딩 캘리브레이션 15차 반영 (2026-12-07, 이슈 #159, 브랜치 `pickle/159`)**
