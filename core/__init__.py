@@ -25,14 +25,18 @@ from .question_types import (QUESTION_TYPE_REGISTRY, QuestionType,
                              UnknownQuestionTypeError, get_question_type,
                              register_question_type)
 from .ppi_calibration import (VULNERABILITY_WEIGHTS, LEVEL_THRESHOLDS,
+                              SENSITIVITY_KEYWORDS, EXPERIENCE_MARKERS,
+                              DEFAULT_SHRINK_K,
                               Distribution as PpiDistribution,
                               adaptive_lambda, assess_application_scope,
-                              estimate_table, format_estimate_summary,
+                              estimate_table, format_cell_alternatives,
+                              format_estimate_summary,
                               format_scope_advice,
                               format_vulnerability_summary,
-                              parse_distribution, pilot_allocation,
+                              merge_cells, parse_distribution, pilot_allocation,
                               ppi_estimate, residual_variance_from_pairs,
-                              score_question_vulnerability)
+                              score_question_vulnerability,
+                              shrink_cell_estimate, shrink_cell_table)
 from .services import (ExportService, GenerationService, LearningService,
                        PdfQuestionnaireService, QuestionnaireService)
 from .store import MemoryStore, SessionStore, Store
@@ -71,6 +75,9 @@ __all__ = [
     "adaptive_lambda", "residual_variance_from_pairs",
     "score_question_vulnerability", "pilot_allocation",
     "assess_application_scope", "estimate_table",
+    "merge_cells", "shrink_cell_estimate", "shrink_cell_table",
+    "format_cell_alternatives",
+    "SENSITIVITY_KEYWORDS", "EXPERIENCE_MARKERS", "DEFAULT_SHRINK_K",
     "format_estimate_summary", "format_vulnerability_summary",
     "format_scope_advice", "VULNERABILITY_WEIGHTS", "LEVEL_THRESHOLDS",
     "Store", "MemoryStore", "SessionStore",
