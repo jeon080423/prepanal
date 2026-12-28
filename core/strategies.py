@@ -23,7 +23,7 @@ import json
 import random
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, Mapping
 
 from config import STRATEGY_ORDER
 from . import providers as providers_mod
@@ -503,11 +503,23 @@ DIST_QUESTIONS_PER_CALL = 6
 
 def _build_dist_prompt(choice_questions: list[dict],
                        persona_texts: list[str],
-                       anchor_conditional: bool = False) -> str:
-    """Prolific 연구팀(Gordon et al., 2026) 방식: 강제 단일 응답이 아닌 보기별 선택 확률분포를 추출."""
+                       anchor_conditional: bool = False,
+                       question_rag_blocks: Mapping[str, str] | None = None) -> str:
+    """Prolific 연구팀(Gordon et al., 2026) 방식: 강제 단일 응답이 아닌 보기별 선택 확률분포를 추출.
+
+    `question_rag_blocks`(옵트인, 기본 None)는 `core.question_rag`가 문항별로
+    검색한 근거 블록 `{문항 id: 블록 문자열}`이다. 주어지면 **해당 문항 본문
+    바로 아래에만** 붙인다(공용 블록처럼 프롬프트 맨 앞에 두지 않는다 — 무관
+    문항 오염 실증). None/빈 값이면 기존과 바이트 동일한 프롬프트를 만든다.
+    """
     profiles = "\n".join(f"{i + 1}. {t}" for i, t in enumerate(persona_texts))
-    lines = [get_question_type(q["type"]).dist_prompt_fragment(q)
-             for q in choice_questions]
+    lines = []
+    for q in choice_questions:
+        fragment = get_question_type(q["type"]).dist_prompt_fragment(q)
+        rag_block = (question_rag_blocks or {}).get(str(q.get("id")))
+        if rag_block:
+            fragment = f"{fragment}\n{rag_block}"
+        lines.append(fragment)
     qblock = "\n".join(lines)
     anchor_note = ""
     if anchor_conditional:
@@ -540,8 +552,9 @@ JSON 배열로만 출력하세요. 설명이나 코드펜스 없이 아래 형�
 def build_dist_prompt(ctx: GenerationContext,
                       choice_questions: list[dict],
                       persona_texts: list[str],
-                      anchor_conditional: bool = False) -> str:
-    """분포추출 프롬프트 + 청소년 모드 변형 블록 (#32).
+                      anchor_conditional: bool = False,
+                      question_rag_blocks: Mapping[str, str] | None = None) -> str:
+    """분포추출 프롬프트 + 청소년 모드 변형 블록 (#32) + 문항별 RAG 근거(옵트인).
 
     청소년 모드(`ctx.respondent_mode == "youth"`)이고 변형이 off가
     아닐 때만, `_build_dist_prompt` 결과 뒤에 **빈 줄 하나**를 두고
@@ -550,12 +563,18 @@ def build_dist_prompt(ctx: GenerationContext,
     (ADULT_GOLDEN_SHA256은 fake LLM이 프롬프트를 무시해 프롬프트
     변경을 잡지 못한다).
 
+    `question_rag_blocks`(기본 None)는 문항별 RAG 근거 블록으로, 성인
+    경로에서만 각 문항 아래에 붙는다. 기본값 None/빈 dict이면 프롬프트는
+    기존과 바이트 동일하다(14·15차 경로 및 685·684·680호 출력 변화 0건).
+
     변형은 `ctx.youth_prompt_variant`에서 읽는다. 등록되지 않은
     값이면 youth_prompt_block이 ValueError를 낸다(조용히 기준선으로
     돌지 않는다).
     """
-    prompt = _build_dist_prompt(choice_questions, persona_texts,
-                                anchor_conditional)
+    adult = getattr(ctx, "respondent_mode", "adult") != "youth"
+    prompt = _build_dist_prompt(
+        choice_questions, persona_texts, anchor_conditional,
+        question_rag_blocks=question_rag_blocks if adult else None)
     macro = getattr(ctx, "macro_result", None) or {}
     macro_block = macro.get("block")
     if macro_block and getattr(ctx, "respondent_mode", "adult") != "youth":
