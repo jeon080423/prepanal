@@ -153,6 +153,52 @@ EXPERIENCE_MARKERS = (
     "경험", "적이 있", "적은 있", "요구받", "받은 적",
 )
 
+# ---------------------------------------------------------------------------
+# 외부 사실·인물 의존 / 규범 우선순위 / 과거 회차 변동성 신호 (2026-12-29)
+#
+# 686호 보강실험 ①에서 기존 신호(범주 다양성·유보율·평가 프레임 등)가 실패 문항
+# 세 개(Q3 후보 적합·Q4 후보 적합·Q6 정책 우선점)를 모두 9.9점(낮음)으로 놓쳤다.
+# 셋 다 "3지 선택·균형 분포"라 기존 구조 신호가 0에 가까웠고, 정작 오차를 만든
+# 요인은 (a) 조사 시점의 외부 사실·인물(후보 지명·적합도), (b) 평가쌍이 없는
+# 규범적 우선순위 선택, (c) 과거 회차 대비 분포 이동이었다.
+#
+# 신호는 모두 **고정 표지가 하나도 걸리지 않으면 만들지 않는다(None)** — 그래서
+# 일반 정치 축(대통령 직무·정당 지지·정책 찬반)과 기존 문항 점수는 한 점도 바뀌지
+# 않는다(기존 '민감 문항' 신호와 같은 불변 원칙).
+#
+# 가중치 설계 근거(시작값):
+#   - 사실·인물 의존 0.18 — 686호 실패 문항의 가장 큰 원인(후보자 평가). 세 문항 중
+#     두 문항에 켜지고, 켜진 문항은 '매우 높음' 구간으로 올라가 파일럿 우선 배분된다.
+#   - 규범 우선순위 0.18 — 정책 우선점처럼 사실을 줘도 움직이지 않는 선택형.
+#   - 과거 회차 변동성 0.14 — 옵션 입력(historical_volatility/trend_delta). 직전 회차
+#     값 고정(anchoring)으로 오차가 커진 문항(도메인 RAG ② Q1 +5.1%p)을 잡는다.
+#   세 가중치 모두 기존 신호의 합(약 1.20)과 비슷한 비중으로 두되, 신호가 켜진
+#   문항에서만 가중치 합에 들어가 정규화된다(noisy-OR).
+# ---------------------------------------------------------------------------
+
+# 외부 사실·인물 의존 — 인물·후보·임명·적합도 평가를 묻는 문항의 **고정 표지**.
+# 고유명사·특정 조사 수치가 아니라 일반 명사만 둔다.
+FACT_ACTOR_STRONG_MARKERS = (
+    "후보", "지명", "임명", "인선", "인사청문", "청문회", "적합",
+)
+# 직책 표지 — 강한 표지가 하나 이상 있을 때만 점수를 보강한다(단독으로는 켜지지 않는다:
+# '대법원장'·'국무총리' 같은 일반 정치·사건 평가 문항에 새어 들어가지 않게).
+FACT_ACTOR_ROLE_MARKERS = (
+    "장관", "차관", "국무총리", "원장", "위원장", "대사", "의원",
+)
+# 규범적 우선순위·트레이드오프 — "무엇을 우선시" "어느 쪽에 더 중점" 같은 선택형.
+# 평가쌍(긍정↔부정)이 이미 있는 문항은 '평가 프레임' 신호가 맡으므로 건드리지 않는다.
+NORMATIVE_PRIORITY_MARKERS = (
+    "우선시", "우선순위", "우선점", "무엇을 우선", "우선해야", "더 우선",
+    "정책 우선", "중점을 두", "더 중점", "무엇이 더 중요", "더 중요하",
+    "먼저 해야", "먼저 해결", "무엇을 먼저", "어느 쪽을 더", "어느 쪽에 더",
+)
+# 과거 회차 변동성 — 비율 스케일 포화점(0.10 = 10%p 이동).
+VOLATILITY_SATURATION = 0.10
+TREND_DELTA_FREE_PP = 0.02          # |추세 변화| 2%p 이하는 0점
+TREND_DELTA_SATURATION = 0.10       # 10%p에서 포화
+
+
 # 축소 추정(경험적 베이즈) 시작값 — k가 클수록 작은 셀이 전체 평균 쪽으로
 # 더 당겨진다. 셀 표본이 k명일 때 원시 값과 전체 평균의 중간이 된다.
 DEFAULT_SHRINK_K = 30.0
@@ -831,6 +877,9 @@ VULNERABILITY_WEIGHTS = {
     "척도 단계": 0.12,
     "보기 수": 0.05,
     "민감 문항": 0.15,
+    "사실·인물 의존": 0.18,
+    "규범 우선순위": 0.18,
+    "과거 회차 변동성": 0.14,
     "실측 오차": 0.10,
 }
 
@@ -1107,9 +1156,104 @@ def _signal_sensitivity(text: str, options: Sequence[str]) -> dict | None:
     return _signal("민감 문항", score, " · ".join(evidence))
 
 
+def _signal_fact_actor(text: str, options: Sequence[str]) -> dict | None:
+    """외부 사실·인물 의존 — 후보·지명·임명·적합도 평가처럼 조사 시점의 외부
+    사실(인물·사건)이 분포를 좌우하는 문항인지.
+
+    고정 표지(`FACT_ACTOR_STRONG_MARKERS`)가 하나도 없으면 None — 대통령 직무·
+    정당 지지·정책 찬반 같은 일반 정치 축 문항의 점수는 바뀌지 않는다.
+    직책 표지(`FACT_ACTOR_ROLE_MARKERS`)는 강한 표지가 있을 때만 가중한다.
+
+    점수(시작값): 강한 표지 + 직책 표지 합계 1개 → 0.55 · 2개 → 0.75 · 3개 이상 → 0.90.
+    """
+    blob = " ".join([str(text or ""), *(str(o) for o in options or [])])
+    strong = [m for m in FACT_ACTOR_STRONG_MARKERS if m in blob]
+    if not strong:
+        return None
+    roles = [m for m in FACT_ACTOR_ROLE_MARKERS if m in blob]
+    hits = len(strong) + len(roles)
+    if hits >= 3:
+        score = 0.90
+    elif hits == 2:
+        score = 0.75
+    else:
+        score = 0.55
+    evidence = (f"인물·후보·임명 평가 표지 {len(strong)}개"
+                f"({', '.join(strong[:4])})")
+    if roles:
+        evidence += f" + 직책 {len(roles)}개({', '.join(roles[:4])})"
+    return _signal("사실·인물 의존", score, evidence)
+
+
+def _signal_normative_priority(text: str, options: Sequence[str]) -> dict | None:
+    """규범적 우선순위·트레이드오프 — 무엇을 우선시할지/어느 쪽에 더 중점을 둘지
+    묻는 **평가쌍 없는** 선택형인지.
+
+    보기에 긍정↔부정 평가쌍(`_POSITIVE_MARKERS`/`_NEGATIVE_MARKERS`)이 이미 있으면
+    None(그 문항은 '평가 프레임' 신호가 맡는다). 우선순위 표현이 없으면 None.
+
+    점수(시작값): 표현 1개 → 0.60 · 2개 → 0.80 · 3개 이상 → 0.85.
+    """
+    opts = [str(o) for o in options or []]
+    pos = [o for o in opts if any(m in o for m in _POSITIVE_MARKERS)]
+    neg = [o for o in opts if any(m in o for m in _NEGATIVE_MARKERS)]
+    if pos and neg:
+        return None
+    blob = str(text or "")
+    hits = [m for m in NORMATIVE_PRIORITY_MARKERS if m in blob]
+    if not hits:
+        return None
+    if len(hits) >= 3:
+        score = 0.85
+    elif len(hits) == 2:
+        score = 0.80
+    else:
+        score = 0.60
+    return _signal("규범 우선순위", score,
+                   f"우선순위·트레이드오프 표현 {len(hits)}개({', '.join(hits[:4])})")
+
+
+def _signal_historical_volatility(historical_volatility: float | None = None,
+                                  trend_delta: float | None = None) -> dict | None:
+    """과거 회차/시계열 변동성 — 직전 회차 대비 분포가 얼마나 움직였는지.
+
+    옵션 입력이다. 둘 다 없으면 None을 돌려 기존 점수와 호환된다.
+        historical_volatility: 회차 간 분포 이동 크기(0~1 비율, 0.05 = 5%p).
+            `VOLATILITY_SATURATION`(0.10)에서 포화.
+        trend_delta: 직전 회차 대비 추세 변화(부호 포함 비율). |Δ| 2%p 이하는 0,
+            10%p에서 포화.
+    """
+    vals: list[float] = []
+    parts: list[str] = []
+    if historical_volatility is not None:
+        try:
+            hv = float(historical_volatility)
+        except (TypeError, ValueError):
+            raise ValueError(f"historical_volatility가 숫자가 아닙니다: {historical_volatility!r}")
+        if not math.isfinite(hv) or hv < 0:
+            raise ValueError(f"historical_volatility는 0 이상이어야 합니다: {historical_volatility!r}")
+        vals.append(_clip(hv / VOLATILITY_SATURATION))
+        parts.append(f"회차 간 분포 이동 {hv * 100:.1f}%p")
+    if trend_delta is not None:
+        try:
+            td = float(trend_delta)
+        except (TypeError, ValueError):
+            raise ValueError(f"trend_delta가 숫자가 아닙니다: {trend_delta!r}")
+        if not math.isfinite(td):
+            raise ValueError(f"trend_delta가 유한한 숫자가 아닙니다: {trend_delta!r}")
+        vals.append(_clip((abs(td) - TREND_DELTA_FREE_PP)
+                          / (TREND_DELTA_SATURATION - TREND_DELTA_FREE_PP)))
+        parts.append(f"최근 추세 Δ {td * 100:+.1f}%p")
+    if not vals:
+        return None
+    return _signal("과거 회차 변동성", max(vals), " · ".join(parts))
+
+
 def score_question_vulnerability(question: Mapping[str, Any], synthetic: Any = None,
                                  *, human: Any = None,
-                                 drop_labels: Sequence[str] = ()) -> dict:
+                                 drop_labels: Sequence[str] = (),
+                                 historical_volatility: float | None = None,
+                                 trend_delta: float | None = None) -> dict:
     """문항 1건의 LLM 취약도를 사전 진단한다.
 
     파일럿을 붙이기 **전에** 어떤 문항이 위험한지 점수로 매겨, 인간 표본을
@@ -1125,6 +1269,10 @@ def score_question_vulnerability(question: Mapping[str, Any], synthetic: Any = N
         synthetic: 합성 응답 분포(선택). 없으면 구조 신호만 쓴다.
         human: 인간 파일럿 분포(선택). 주면 실측 오차 신호가 더해진다.
         drop_labels: 분포에서 제외할 보기.
+        historical_volatility: 과거 회차 간 분포 이동 크기(선택, 0~1 비율).
+            주어질 때만 '과거 회차 변동성' 신호가 켜진다.
+        trend_delta: 직전 회차 대비 추세 변화(선택, 부호 포함 비율).
+            주어질 때만 '과거 회차 변동성' 신호가 켜진다.
 
     Returns:
         dict: `question_id`·`text`·`score`(0~100)·`level`·`signals`(목록)·
@@ -1168,6 +1316,9 @@ def score_question_vulnerability(question: Mapping[str, Any], synthetic: Any = N
         _signal_scale(options, qtype),
         _signal_option_count(options),
         _signal_sensitivity(text, options),
+        _signal_fact_actor(text, options),
+        _signal_normative_priority(text, options),
+        _signal_historical_volatility(historical_volatility, trend_delta),
     ):
         if sig is not None:
             signals.append(sig)
@@ -1242,7 +1393,9 @@ def pilot_allocation(questions: Sequence[Mapping[str, Any]],
                      min_n: int = DEFAULT_PILOT_MIN_PER_QUESTION,
                      max_n: int = DEFAULT_PILOT_MAX_PER_QUESTION,
                      floor_weight: float = DEFAULT_PILOT_FLOOR_WEIGHT,
-                     drop_labels: Sequence[str] = ()) -> dict:
+                     drop_labels: Sequence[str] = (),
+                     historical_volatility: Mapping[str, float] | None = None,
+                     trend_delta: Mapping[str, float] | None = None) -> dict:
     """문항별 취약도에 따라 인간 파일럿 표본을 배분한다.
 
     배분 가중치는 ``floor + (1−floor)·score/100``이다 — 취약도가 낮아도
@@ -1259,6 +1412,9 @@ def pilot_allocation(questions: Sequence[Mapping[str, Any]],
         max_n: 문항당 최대.
         floor_weight: 취약도와 무관한 기본 가중치(0~1).
         drop_labels: 분포에서 제외할 보기.
+        historical_volatility: {문항 id: 과거 회차 간 분포 이동(0~1 비율)}(선택).
+            주어지면 문항별 취약도 채점에 '과거 회차 변동성' 신호로 들어간다.
+        trend_delta: {문항 id: 직전 회차 대비 추세 변화}(선택).
 
     Returns:
         dict: `allocation`({문항 id: 인원})·`scores`·`levels`·`weights`·
@@ -1272,6 +1428,8 @@ def pilot_allocation(questions: Sequence[Mapping[str, Any]],
         raise ValueError(f"floor_weight는 0~1 사이여야 합니다: {floor_weight}")
     distributions = distributions or {}
     human_distributions = human_distributions or {}
+    historical_volatility = historical_volatility or {}
+    trend_delta = trend_delta or {}
     prepared = [q for q in questions or [] if isinstance(q, Mapping)]
     if not prepared:
         raise ValueError("문항 목록이 비었습니다.")
@@ -1284,7 +1442,9 @@ def pilot_allocation(questions: Sequence[Mapping[str, Any]],
         qid = str(q.get("id") or f"_q{idx}")
         diag = score_question_vulnerability(
             q, distributions.get(qid),
-            human=human_distributions.get(qid), drop_labels=drop_labels)
+            human=human_distributions.get(qid), drop_labels=drop_labels,
+            historical_volatility=historical_volatility.get(qid),
+            trend_delta=trend_delta.get(qid))
         scores[qid] = diag["score"]
         levels[qid] = diag["level"]
         raw_weights[qid] = floor_weight + (1.0 - floor_weight) * diag["score"] / 100.0
@@ -1984,5 +2144,8 @@ __all__ = [
     "LEVEL_THRESHOLDS",
     "SENSITIVITY_KEYWORDS",
     "EXPERIENCE_MARKERS",
+    "FACT_ACTOR_STRONG_MARKERS",
+    "FACT_ACTOR_ROLE_MARKERS",
+    "NORMATIVE_PRIORITY_MARKERS",
     "DEFAULT_SHRINK_K",
 ]
